@@ -23,7 +23,9 @@ from contextlib import asynccontextmanager, redirect_stdout, redirect_stderr
 from enum import Enum
 from pathlib import Path
 from starlette.exceptions import HTTPException
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Mount
+from starlette.staticfiles import StaticFiles
 from dialeng.notebook_id import (
     nb_id_encode_part as _shared_nb_id_encode_part,
     nb_id_from_path as _shared_nb_id_from_path,
@@ -32,6 +34,7 @@ from dialeng.notebook_id import (
 
 # New streaming kernel
 from dialeng.services.kernel import KernelService
+from dialeng.services import cell_tools
 from dialeng.services.kernel.execution_queue import ExecutionQueue
 from dialeng.document.cell import Cell, CellType, CellState, CellOutput, CollapseLevel
 
@@ -47,8 +50,7 @@ from dialeng.services.dialoghelper_service import (
     get_context_inspection,
 )
 from dialeng.services.credential_service import (
-    detect_credentials, detect_credential_inventory, refresh_credential_inventory,
-    refresh_credential_inventory_async,
+    detect_credentials, refresh_credential_inventory_async,
     build_initial_credential_inventory, credential_status_from_inventory,
     get_available_modes, print_credential_status, print_credential_inventory,
     CredentialInventory, CredentialStatus,
@@ -69,6 +71,7 @@ from dialeng.services.shell_service import (
 )
 from dialeng.services.broadcast_service import BroadcastManager
 from dialeng.services.file_editor_service import FileEditorService
+from dialeng.services.loopback_http import LoopbackHTTPMiddleware
 from dialeng.services.operation_log import elapsed_ms, log_operation, new_operation_id
 from dialeng.services.performance_service import (
     RequestMetricsMiddleware,
@@ -166,15 +169,62 @@ def _apply_llm_inventory(inventory: CredentialInventory) -> None:
     DEFAULT_MODEL = DIALENG_CONFIG.get_default_model(DEFAULT_LLM_PROVIDER)
     DEFAULT_DIALOG_MODE = DIALENG_CONFIG.default_mode if CREDENTIAL_INVENTORY.available else "mock"
     llm_service.invalidate_providers()
+    _sync_codex_models()
 
 
-def _refresh_llm_runtime(*, probe_all: bool = True) -> None:
-    """Synchronously refresh provider/model availability for explicit actions."""
-    if probe_all:
-        inventory = refresh_credential_inventory(NOTEBOOKS_DIR / ".env")
-    else:
-        inventory = detect_credential_inventory(NOTEBOOKS_DIR / ".env", force=True)
-    _apply_llm_inventory(inventory)
+def _sync_codex_models() -> None:
+    global DEFAULT_MODEL
+    codex = CREDENTIAL_INVENTORY.get("openai_codex")
+    if not codex or not codex.authenticated:
+        return
+    catalog = openai_codex_auth_service.model_catalog
+    if catalog.due and not catalog.models:
+        codex.validation_state = "validating"
+        codex.models = []
+        return
+    codex.validation_state = "ready"
+    codex.refresh_models()
+    if DEFAULT_LLM_PROVIDER == "openai_codex":
+        DEFAULT_MODEL = DIALENG_CONFIG.get_default_model("openai_codex")
+    for nb_id, nb in notebooks.items():
+        if nb.llm_provider == "openai_codex" and not _active_prompt_cells(nb_id):
+            _validate_notebook_model(nb)
+
+
+def _validate_notebook_model(nb: "Notebook") -> None:
+    validated = DIALENG_CONFIG.validate_model(nb.llm_provider, nb.model)
+    if validated != nb.model:
+        nb.model = validated
+        nb.modified = True
+
+
+async def _discover_codex_models() -> None:
+    if DIALENG_CONFIG.openai_codex_enabled and os.environ.get("DIALENG_E2E") != "1":
+        from dialeng.services.llm.providers.openai_codex_provider import OpenAICodexProvider
+
+        await openai_codex_auth_service.model_catalog.refresh(OpenAICodexProvider())
+
+
+async def _refresh_provider_inventory() -> CredentialInventory:
+    """Discover Codex choices before building the shared provider snapshots."""
+    await _discover_codex_models()
+    return await refresh_credential_inventory_async(NOTEBOOKS_DIR / ".env")
+
+
+async def _ensure_codex_models() -> None:
+    """Join startup discovery or refresh an expired list outside notebook locks."""
+    codex = CREDENTIAL_INVENTORY.get("openai_codex")
+    if not codex or not codex.authenticated or not DIALENG_CONFIG.openai_codex_enabled:
+        return
+    if codex.validation_state != "validating" and not openai_codex_auth_service.model_catalog.due:
+        return
+    await _discover_codex_models()
+    if not openai_codex_auth_service.is_authenticated:
+        await _refresh_llm_after_auth()
+        return
+    _sync_codex_models()
+    await broadcast_all_llm_statuses()
+    await broadcast_all_kernel_snapshots()
 
 
 def _load_initial_llm_runtime() -> None:
@@ -346,7 +396,14 @@ async def finalize_cell_execution(nb_id: str, cell, has_error: bool):
 # ============================================================================
 
 async def mock_llm_stream(prompt: str, context: str, use_thinking: bool = False):
-    """Mock LLM for demo (replace with real API)"""
+    """Show local dialog help or stream a demo response."""
+    from dialeng.services.llm.dialog_help import mock_dialog_help
+
+    help_text = mock_dialog_help(prompt)
+    if help_text:
+        yield {"type": "chunk", "content": help_text}
+        return
+
     # Simulate thinking phase if enabled
     if use_thinking:
         yield {"type": "thinking_start"}
@@ -1194,11 +1251,11 @@ def _load_notebook(path: str) -> Notebook:
     # Persisted unavailable selections remain visible and are rejected at run.
     if not CREDENTIAL_INVENTORY.available:
         nb.dialog_mode = "mock"
-    if selected and (selected.authenticated or not nb.model):
-        validated_model = DIALENG_CONFIG.validate_model(nb.llm_provider, nb.model)
-        if validated_model != nb.model:
-            nb.model = validated_model
-            nb.modified = True
+    # A saved account-only model may be missing from the static project list.
+    pending = (nb.llm_provider == "openai_codex" and nb.model and selected
+               and selected.validation_state == "validating")
+    if selected and (selected.authenticated or not nb.model) and not pending:
+        _validate_notebook_model(nb)
     performance_monitor.observe_duration(
         "notebook.load",
         elapsed_ms(start),
@@ -1358,109 +1415,6 @@ def save_notebook(notebook_id: str, *, overwrite_external: bool = False):
 
 def list_notebooks() -> List[str]:
     return [p.stem for p in NOTEBOOKS_DIR.glob("*.ipynb")]
-
-
-def _deduplicate_response_text(text: str) -> str:
-    """
-    Detect and remove duplicated content in response text.
-
-    Sometimes the LLM produces duplicated output, especially when:
-    - Tool results are processed without proper context
-    - Multiple tool loop iterations cause confusion
-
-    This function detects patterns like:
-    - "ResponseABC...ResponseABC" (exact duplication)
-    - "ResponseABC...fragmentABC" (partial duplication with fragment)
-
-    Args:
-        text: The response text that may contain duplication
-
-    Returns:
-        Cleaned text with duplications removed
-
-    ## Bug Fix History (2026-01-25)
-
-    ### Issue: False Positive Truncation
-
-    **Symptom:** Legitimate responses were being truncated. For example, a 150-character
-    response "Based on the calculations:\n\n**Statistics for [10, 20, 30, 40]:**..."
-    was cut off after only 50 characters.
-
-    **Root Cause:** The partial overlap detection loop (lines ~659-663) was checking if
-    ANY suffix of `first_end` appeared in `second_sample`, including single characters:
-
-        # OLD CODE (buggy):
-        for i in range(min(50, len(first_end))):
-            if first_end[i:] in second_sample:  # At i=49, first_end[49:] = ","
-                return text[:split_point].strip()  # FALSE POSITIVE!
-
-    When i reached high values (e.g., 49), `first_end[49:]` would be just a single
-    character like `","`. Common punctuation trivially appears in most text, causing
-    false positive "duplication" detection.
-
-    **Fix:** Added minimum overlap length requirement (20 characters). Short matches
-    like single punctuation marks are now ignored:
-
-        # NEW CODE (fixed):
-        min_overlap_len = 20
-        for i in range(min(50, len(first_end) - min_overlap_len)):
-            overlap = first_end[i:]
-            if len(overlap) >= min_overlap_len and overlap in second_sample:
-                return text[:split_point].strip()
-
-    ### Future Improvement Suggestions
-
-    1. **Smarter duplication detection:** Instead of substring matching, consider
-       using sequence alignment algorithms (like difflib.SequenceMatcher) with a
-       similarity threshold (e.g., 80% match = duplication).
-
-    2. **LLM-specific patterns:** Track known LLM duplication patterns (e.g., when
-       tool results cause the model to repeat its analysis verbatim).
-
-    3. **Confidence scoring:** Return both the cleaned text and a confidence score
-       indicating how certain we are that duplication was detected.
-
-    4. **Configurable threshold:** Make min_overlap_len configurable via dialeng_config.json
-       so users can tune sensitivity based on their use case.
-
-    5. **Unit tests:** Add comprehensive tests with edge cases to prevent regressions.
-    """
-    if not text or len(text) < 100:
-        return text
-
-    # Try to find duplicated content by looking for repeated substrings
-    # Start from the middle and work backwards to find the longest match
-    text_len = len(text)
-
-    # Check if the second half is largely a repeat of the first half
-    for split_point in range(text_len // 3, 2 * text_len // 3):
-        first_part = text[:split_point].strip()
-        second_part = text[split_point:].strip()
-
-        if not first_part or not second_part:
-            continue
-
-        # Check if second_part starts similarly to first_part (within first 100 chars)
-        first_start = first_part[:100] if len(first_part) > 100 else first_part
-        if first_start in second_part[:200]:
-            # Found duplication - return just the first part
-            return first_part
-
-        # Check if second_part ends similarly to first_part's ending
-        # IMPORTANT: Require minimum 20 characters for overlap to avoid false positives
-        # from short common strings like ",", ":", "-", etc.
-        first_end = first_part[-100:] if len(first_part) > 100 else first_part
-        if len(second_part) > 50:
-            second_sample = second_part[:150]
-            # Look for a significant overlap (must be at least 20 chars to be meaningful)
-            min_overlap_len = 20
-            for i in range(min(50, len(first_end) - min_overlap_len)):
-                overlap = first_end[i:]
-                if len(overlap) >= min_overlap_len and overlap in second_sample:
-                    # Found partial duplication - return text up to where duplication starts
-                    return text[:split_point].strip()
-
-    return text
 
 
 def _format_tool_steps_markdown(tool_events: dict) -> str:
@@ -1640,20 +1594,22 @@ def _ordered_cell_ids(nb) -> list[str]:
     return [cell.id for cell in nb.cells]
 
 
+def _cell_insert_html(cell: Cell, nb_id: str, index: int) -> str:
+    return to_xml(CellView(cell, nb_id)) + to_xml(AddButtons(index + 1, nb_id))
+
+
 def _cell_add_payload(nb, nb_id: str, cell_id: str) -> dict:
     """Build a structural add payload with canonical notebook order."""
     cell = nb.get_cell(cell_id)
     idx = nb.get_cell_index(cell_id)
     if cell is None or idx < 0:
         raise ValueError(f"Cell {cell_id} not found in notebook {nb_id}")
-    cell_html = to_xml(CellView(cell, nb_id))
-    add_html = to_xml(AddButtons(idx + 1, nb_id))
     return {
         "type": "cell_add",
         "cell_id": cell.id,
         "version": cell.version,
         "pos": idx,
-        "html": cell_html + add_html,
+        "html": _cell_insert_html(cell, nb_id, idx),
         "ordered_cell_ids": _ordered_cell_ids(nb),
         "notebook_revision": _get_notebook_revision(nb_id),
         "structure_revision": _get_structure_revision(nb_id),
@@ -1926,6 +1882,9 @@ app, rt = fast_app(
     # reachable. FastHTML still supplies its other default browser helpers.
     htmx=False,
     exts='ws',
+    # Mount before fast_app's generic file route so conditional requests
+    # for unchanged scripts and styles return 304 without a second transfer.
+    routes=[Mount("/static", app=StaticFiles(directory=Path(__file__).parent / "static"))],
     static_path=str(Path(__file__).parent),
     hdrs=(
         Script(src=_static_asset_url("vendor/htmx-2.0.7.min.js")),
@@ -1934,6 +1893,7 @@ app, rt = fast_app(
         Link(rel="stylesheet", href=_static_asset_url("css/base.css")),
         Link(rel="stylesheet", href=_static_asset_url("css/components.css")),
         Link(rel="stylesheet", href=_static_asset_url("css/editor.css")),
+        Link(rel="stylesheet", href=_static_asset_url("css/cell_tools.css")),
         # Highlight.js for markdown code blocks
         Link(rel="stylesheet", href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css"),
         Script(src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"),
@@ -1947,9 +1907,11 @@ app, rt = fast_app(
         # App JS - External JavaScript (after libraries)
         Script(src=_static_asset_url("js/workspace_ui.js")),
         Script(src=_static_asset_url("js/app.js")),
+        Script(src=_static_asset_url("js/cell_tools.js")),
     )
 )
 app.add_middleware(RequestMetricsMiddleware, monitor=performance_monitor)
+app.add_middleware(LoopbackHTTPMiddleware)
 
 
 async def _initialize_remote_services() -> None:
@@ -1958,7 +1920,7 @@ async def _initialize_remote_services() -> None:
     remote_service_state["colab"] = "validating" if DIALENG_CONFIG.colab_enabled else "disabled"
     performance_monitor.record_event("remote_services.begin")
     provider_task = asyncio.create_task(
-        refresh_credential_inventory_async(NOTEBOOKS_DIR / ".env"),
+        _refresh_provider_inventory(),
         name="dialeng-provider-inventory",
     )
     colab_task = asyncio.create_task(_init_colab_async(), name="dialeng-colab-init")
@@ -2215,17 +2177,6 @@ async def post(nb_id: str, action_name: str, request):
     except Exception as e:
         print(f"[EXT] Action '{action_name}' failed: {e}", flush=True)
         return {"error": str(e)}, 500
-
-# Static file serving
-@rt("/static/{path:path}")
-async def get(path: str):
-    """Serve static files from the static/ directory with no-cache headers for dev."""
-    from starlette.responses import FileResponse
-    file_path = Path(__file__).parent / "static" / path
-    if file_path.exists() and file_path.is_file():
-        return FileResponse(file_path, headers={"Cache-Control": "no-cache"})
-    return "Not found", 404
-
 
 # ============================================================================
 # Routes
@@ -2566,7 +2517,7 @@ async def _render_notebook_page(nb_id: str):
     nb_kernel_alive = kernel_service.kernel_is_alive(nb_id)
     kernel_nbs = {nid for nid in kernel_service._kernels if kernel_service.kernel_is_alive(nid)}
     llm_snapshot = _get_llm_status_snapshot(nb)
-    available_models = DIALENG_CONFIG.get_model_choices(nb.llm_provider)
+    available_models = _notebook_model_choices(nb)
     return NotebookPage(nb, nb_list, AVAILABLE_DIALOG_MODES, available_models,
                         available_providers=llm_snapshot["providers"], config=config,
                         shfmt_available=SHFMT_AVAILABLE,
@@ -2688,6 +2639,13 @@ async def post(nb_id: str, mode: str):
     await broadcast_kernel_snapshot(nb_id)
     return ""
 
+def _notebook_model_choices(nb: Notebook) -> list[tuple[str, str]]:
+    status = CREDENTIAL_INVENTORY.get(nb.llm_provider)
+    if nb.llm_provider == "openai_codex" and status and status.validation_state == "validating":
+        return [("", "Loading Codex models…")]
+    return DIALENG_CONFIG.get_model_choices(nb.llm_provider)
+
+
 @rt("/dialeng/{nb_id}/model")
 async def post(nb_id: str, model: str):
     if _active_prompt_cells(nb_id):
@@ -2721,13 +2679,13 @@ async def post(nb_id: str, provider: str):
             "message": "That LLM provider is not authenticated.",
             "tone": "error",
         })
-        return ModelSelect(nb, DIALENG_CONFIG.get_model_choices(nb.llm_provider))
+        return ModelSelect(nb, _notebook_model_choices(nb))
     nb.llm_provider = provider
     nb.model = DIALENG_CONFIG.validate_model(provider, None)
     nb.modified = True
     await broadcast_llm_status(nb_id)
     await broadcast_kernel_snapshot(nb_id)
-    return ModelSelect(nb, DIALENG_CONFIG.get_model_choices(provider))
+    return ModelSelect(nb, _notebook_model_choices(nb))
 
 @rt("/dialeng/{nb_id}/safe_mode")
 async def post(nb_id: str, safe_mode: str = "false"):
@@ -3534,9 +3492,12 @@ async def get(nb_id: str):
 
 async def _refresh_llm_after_auth() -> None:
     """Rebuild inventory/provider instances and notify every connected tab."""
-    _refresh_llm_runtime()
+    _apply_llm_inventory(await _refresh_provider_inventory())
     await broadcast_all_llm_statuses()
     await broadcast_all_kernel_snapshots()
+    await _broadcast_settings_changed(settings_snapshot(
+        NOTEBOOKS_DIR / "dialeng_config.json", activation=_settings_activation
+    ))
 
 
 @rt("/dialeng/{nb_id}/llm/status")
@@ -3599,8 +3560,9 @@ async def post():
     return openai_codex_auth_service.status()
 
 @rt("/settings")
-def get():
+async def get():
     """Return the current backend-authoritative settings snapshot."""
+    await _ensure_codex_models()
     return JSONResponse(settings_snapshot(
         NOTEBOOKS_DIR / "dialeng_config.json",
         activation=_settings_activation,
@@ -3638,7 +3600,7 @@ async def _activate_settings(revision: str, changed_paths: list[str]) -> None:
         ))
         try:
             set_skill_root(NOTEBOOKS_DIR)
-            inventory = await refresh_credential_inventory_async(NOTEBOOKS_DIR / ".env")
+            inventory = await _refresh_provider_inventory()
             if settings_snapshot(config_path)["revision"] != revision:
                 return
             _apply_llm_inventory(inventory)
@@ -3828,11 +3790,14 @@ async def post(
     expected_revision: int = -1,
     expected_structure_revision: int = -1,
     operation_id: str = "",
+    initial_prompt: str = "",
 ):
     nb = get_notebook(nb_id)
     if pos < 0:
         pos = len(nb.cells)
     new_cell = notebook_mutation_service.add(nb, position=pos, cell_type=type)
+    if type == "prompt" and initial_prompt:
+        new_cell.source = initial_prompt
     _touch_structure_revision(nb_id, "cell_add")
     await event_bus.emit("cell.added", {
         "notebook_id": nb_id,
@@ -3850,7 +3815,7 @@ async def post(
     await broadcast_json(nb_id, _cell_add_payload(nb, nb_id, new_cell.id))
     await _mark_outline_dirty(nb_id, reason="cell_add")
 
-    return ""
+    return Response("", headers={"X-Dialeng-Cell": new_cell.id}) if initial_prompt else ""
 
 @rt("/dialeng/{nb_id}/cell/{cid}")
 @serialized_notebook_mutation
@@ -4140,6 +4105,43 @@ async def post(
     # unnecessary HTMX lifecycle work on the initiating tab.
     return ""
 
+@rt("/dialeng/{nb_id}/cell/{cid}/paste", methods=["POST"])
+@serialized_notebook_mutation
+async def paste_cells(
+    nb_id: str, cid: str, mode: str, clipboard: str,
+    expected_structure_revision: int = -1, operation_id: str = "",
+):
+    """Insert snapshots or relocate live cells after the selected cell."""
+    nb = get_notebook(nb_id)
+    try:
+        items = json.loads(clipboard)
+        pasted = notebook_mutation_service.paste_after(nb, cid, mode=mode, items=items)
+    except ValueError as exc:
+        return JSONResponse({"message": str(exc)}, status_code=400)
+
+    reason = "cell_move" if mode == "cut" else "cell_add"
+    _touch_structure_revision(nb_id, reason)
+    pos = nb.get_cell_index(cid) + 1
+    for offset, cell in enumerate(pasted):
+        event = {"notebook_id": nb_id, "cell_id": cell.id, "position": pos + offset}
+        if mode == "cut":
+            await event_bus.emit("cell.moved", {**event, "direction": "after"})
+        else:
+            await event_bus.emit("cell.added", {**event, "cell_type": str(cell.cell_type)})
+
+    if mode == "cut":
+        payload = _cell_move_payload(nb, nb_id, pasted[0].id)
+    else:
+        payload = _cell_add_payload(nb, nb_id, pasted[0].id)
+        payload["additional_cells"] = [
+            {"cellId": cell.id, "html": _cell_insert_html(cell, nb_id, i)}
+            for i, cell in enumerate(pasted[1:], start=pos + 1)
+        ]
+    await broadcast_json(nb_id, payload)
+    await _mark_outline_dirty(nb_id, reason=reason)
+    return ""
+
+
 @rt("/dialeng/{nb_id}/cell/{cid}/duplicate")
 @serialized_notebook_mutation
 async def post(
@@ -4316,24 +4318,17 @@ def get(nb_id: str, cid: str):
     cell = nb.get_cell(cid)
     if cell is None or str(cell.cell_type) != "prompt":
         return JSONResponse({"error": "Prompt cell not found."}, status_code=404)
-    report = get_context_inspection(nb_id, cid)
-    if report is None:
-        build_context_messages(nb, cid)
-        report = get_context_inspection(nb_id, cid) or {}
-    from dialeng.services.prompt_parser import parse_prompt
-    expressions = []
-    tool_targets = []
-    current_idx = nb.get_cell_index(cid)
-    for context_cell in nb.cells[:current_idx + 1]:
-        cell_expressions, cell_tools = parse_prompt(context_cell.source or "")
-        expressions.extend(cell_expressions)
-        tool_targets.extend(cell_tools)
+    from dialeng.services.prompt_parser import parse_prompt_context
+    # Selection can change after any move, visibility change or edit.
+    messages = build_context_messages(nb, cid)
+    report = get_context_inspection(nb_id, cid) or {}
+    expressions, tool_targets = parse_prompt_context(cell.source or "", messages)
     report.update({
         "provider": nb.llm_provider,
         "model": nb.model,
         "current_prompt_chars": len(cell.source or ""),
-        "dynamic_expressions": list(dict.fromkeys(expressions)),
-        "declared_tools": list(dict.fromkeys(tool_targets)),
+        "dynamic_expressions": expressions,
+        "declared_tools": tool_targets,
         "built_in_tools_enabled": DIALENG_CONFIG.tool_builtin_enabled,
         "skills_enabled": bool(
             nb.llm_provider == "openai_codex" and DIALENG_CONFIG.skills_enabled
@@ -4341,8 +4336,102 @@ def get(nb_id: str, cid: str):
     })
     return report
 
+@rt("/dialeng/{nb_id}/cell/{cid}/super-edit")
+async def post(nb_id: str, cid: str, selected: str, instruction: str, field: str = "source"):
+    nb = get_notebook(nb_id)
+    cell = nb.get_cell(cid)
+    if cell is None or field not in ("source", "output"):
+        return JSONResponse({"error": "Unknown cell or field."}, status_code=404)
+    text = cell.output if field == "output" else cell.source
+    if not selected or selected not in text or not instruction.strip():
+        return JSONResponse({"error": "Check the selection and instructions."}, status_code=409)
+    if nb.dialog_mode == "mock":
+        return JSONResponse({"error": "Choose a connected model to use Super Edit."}, status_code=400)
+    if nb.llm_provider == "openai_codex":
+        await _ensure_codex_models()
+        _validate_notebook_model(nb)
+    payload = dict(notebook_id=nb_id, cell_id=cid, provider=nb.llm_provider, model=nb.model,
+                   prompt=cell_tools.edit_instruction(text, selected, instruction),
+                   context_messages=build_context_messages(nb, cid))
+    for name in ("prompt.context_built", "prompt.before_request"):
+        event = await event_bus.emit(name, payload)
+        if event.blocked:
+            return JSONResponse({"error": event.reason or "Edit blocked."}, status_code=409)
+        payload = event.payload
+    chunks = []
+    async for item in llm_service.stream_response(
+        payload["prompt"], payload["context_messages"], nb.dialog_mode, nb.model,
+        provider_id=nb.llm_provider,
+    ):
+        if item["type"] == "error":
+            return JSONResponse({"error": item["content"]}, status_code=502)
+        if item["type"] == "chunk":
+            chunks.append(item["content"])
+    if not chunks:
+        return JSONResponse({"error": "No edit returned."}, status_code=502)
+    return {"replacement": "".join(chunks)}
+
+
+@rt("/dialeng/{nb_id}/cell/{cid}/image")
+@serialized_notebook_mutation
+async def post(nb_id: str, cid: str, data: str, expected_version: int):
+    nb = get_notebook(nb_id)
+    cell = nb.get_cell(cid)
+    if not cell or cell.cell_type not in ("note", "prompt") or cell.version != expected_version:
+        return JSONResponse({"error": "The cell changed. Retry the attachment."}, status_code=409)
+    try:
+        name, bundle = await asyncio.to_thread(cell_tools.prepare_image, data)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    cell.attachments[name] = bundle
+    source = cell.source + ("\n\n" if cell.source else "") + f"![Image](attachment:{name})"
+    _commit_cell_source(nb_id, nb, cell, source, reason="cell_image")
+    await broadcast_json(nb_id, _cell_source_payload(nb_id, cell))
+    return {"name": name}
+
+
+@rt("/dialeng/{nb_id}/images")
+def get(nb_id: str, filename: str):
+    import base64
+    if re.fullmatch(r"dialeng-[a-f0-9]{32}\.jpg", filename):
+        for cell in get_notebook(nb_id).cells:
+            bundle = cell.attachments.get(filename)
+            if isinstance(bundle, dict) and isinstance(bundle.get("image/jpeg"), str):
+                try:
+                    image = base64.b64decode(bundle["image/jpeg"], validate=True)
+                except ValueError:
+                    break
+                return Response(image, media_type="image/jpeg", headers={"X-Content-Type-Options": "nosniff"})
+    raise HTTPException(404)
+
+
+@rt("/dialeng/{nb_id}/research")
+async def post(nb_id: str, query: str):
+    if not 0 < len(query.strip()) <= 400:
+        return JSONResponse({"error": "Enter a search query of up to 400 characters."}, status_code=400)
+    try:
+        results = await asyncio.wait_for(asyncio.to_thread(cell_tools.search_web, query), timeout=12)
+    except Exception:
+        return JSONResponse({"error": "Search returned no results or is unavailable."}, status_code=502)
+    return {"results": results}
+
+
+@rt("/dialeng/{nb_id}/anki")
+async def post(nb_id: str, deck: str, cards: str):
+    try:
+        pairs = json.loads(cards)
+        if not isinstance(pairs, list):
+            raise ValueError("Expected a list of cards.")
+        package = await asyncio.to_thread(cell_tools.anki_package, deck, pairs)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return Response(package, media_type="application/octet-stream",
+                    headers={"Content-Disposition": 'attachment; filename="Dialeng.apkg"'})
+
+
 @rt("/dialeng/{nb_id}/cell/{cid}/run")
-async def post(nb_id: str, cid: str, source: str = None, expected_version: int = -1):
+async def post(nb_id: str, cid: str, source: str = None, expected_version: int = -1,
+               response_prefix: str = ""):
     # Guard: require explicit kernel selection before any cell execution
     if not kernel_service.has_kernel(nb_id):
         from starlette.responses import Response
@@ -4350,6 +4439,13 @@ async def post(nb_id: str, cid: str, source: str = None, expected_version: int =
             "HX-Trigger": json.dumps({"kernel-required": {"cellId": cid}})
         })
         return resp
+
+    nb = get_notebook(nb_id)
+    if (nb.llm_provider == "openai_codex" and nb.dialog_mode != "mock"
+            and getattr(nb.get_cell(cid), "cell_type", None) == "prompt"):
+        await _ensure_codex_models()
+        if not _active_prompt_cells(nb_id) and openai_codex_auth_service.model_catalog.models:
+            _validate_notebook_model(nb)
 
     active_prompts = _active_prompt_cells(nb_id)
     if active_prompts:
@@ -4461,7 +4557,7 @@ async def post(nb_id: str, cid: str, source: str = None, expected_version: int =
             "status": "running",
         }
         failure_info: Optional[dict[str, Any]] = None
-        prompt_source = c.source
+        prompt_source = cell_tools.prefill_prompt(c.source, response_prefix)
 
         if nb.dialog_mode != "mock":
             selected_provider = CREDENTIAL_INVENTORY.get(nb.llm_provider)
@@ -4519,6 +4615,8 @@ async def post(nb_id: str, cid: str, source: str = None, expected_version: int =
         else:
             # Use real LLM with dialoghelper context building
             context_messages = build_context_messages(nb, cid)
+            if images := cell_tools.image_blocks(c):
+                context_messages = [*context_messages, {"role": "user", "content": images}]
             context_event = await event_bus.emit("prompt.context_built", {
                 "notebook_id": nb_id,
                 "cell_id": cid,
@@ -4596,6 +4694,8 @@ async def post(nb_id: str, cid: str, source: str = None, expected_version: int =
         terminal_status = "completed"
         try:
             await broadcast_json(nb_id, {"type": "prompt_stream_start", "cell_id": cid})
+            if response_prefix:
+                await broadcast_json(nb_id, {"type": "stream_chunk", "cell_id": cid, "chunk": response_prefix})
             async for item in stream_func:
                 await event_bus.emit("prompt.stream_event", {
                     "notebook_id": nb_id,
@@ -4783,8 +4883,10 @@ async def post(nb_id: str, cid: str, source: str = None, expected_version: int =
                     response_text = "".join(post_tool_text)
                 else:
                     response_text = "".join(pre_tool_text)
-                response_text = _deduplicate_response_text(response_text)
+                # Preserve repeated text (e.g. JSON rows). Only the transport can identify duplicate events.
                 tool_steps_md = _format_tool_steps_markdown(tool_events)
+                if response_prefix and terminal_status == "completed":
+                    response_text = cell_tools.with_prefix(response_prefix, response_text)
                 final_output = tool_steps_md + response_text if tool_steps_md else response_text
                 if terminal_status == "error" and not final_output.strip():
                     final_output = previous_output
@@ -5497,6 +5599,9 @@ async def post(dlg_name: str, id_: str):
     cell.heading_collapsed = not cell.heading_collapsed
     nb.modified = True
     _touch_notebook_revision(dlg_name, "dialoghelper_toggle_header_collapse")
+    await broadcast_json(dlg_name, {"type": "cell_heading_update", "cell_id": cell.id,
+                                     "folded": cell.heading_collapsed,
+                                     "notebook_revision": _get_notebook_revision(dlg_name)})
     # Targeted header OOB (preserves editor DOM)
     await broadcast_to_notebook(dlg_name, CellHeaderOOB(cell, dlg_name))
     return {"status": "ok", "heading_collapsed": cell.heading_collapsed}

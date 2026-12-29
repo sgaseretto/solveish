@@ -58,3 +58,31 @@ def test_context_inspection_matches_included_and_skipped_cells():
     ]
     assert "$`dynamic_name`" in str(messages)
     assert report["dynamic_injections"] == "evaluated_fresh_during_prompt_execution"
+
+
+def test_reloaded_and_copied_dialogs_do_not_share_message_blocks():
+    dialoghelper_service.clear_context_cache()
+    first = _notebook()
+    second = _notebook()
+    second.id = "copy"
+    second.cells[0].source = "Different saved source"
+    reloaded = _notebook()
+    reloaded.cells[0].source = "Changed on disk"
+
+    for notebook in (first, second, reloaded, first):
+        messages = dialoghelper_service.build_context_messages(notebook, "prompt")
+        assert notebook.cells[0].source in messages[0]["content"]
+        messages[0]["content"] = "provider mutation"
+
+
+def test_long_dialog_uses_latest_cells_and_all_pins():
+    notes = [
+        Cell(id=f"n{i}", cell_type="note", source=f"Item {i}", pinned=i < 101)
+        for i in range(1010)
+    ]
+    notebook = Notebook(id="long", cells=[*notes, Cell(id="ask", cell_type="prompt")])
+    dialoghelper_service.build_context_messages(notebook, "ask")
+    report = dialoghelper_service.get_context_inspection("long", "ask")
+    ids = [item["cell_id"] for item in report["included_cells"]]
+    assert ids == [cell.id for cell in notes[:101] + notes[-100:]]
+    assert len(report["truncated_cells"]) == 809

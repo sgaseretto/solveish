@@ -214,6 +214,7 @@ class Cell:
     input_collapse: CollapseLevel = CollapseLevel.EXPANDED
     output_collapse: CollapseLevel = CollapseLevel.EXPANDED
     heading_collapsed: bool = False
+    attachments: dict = field(default_factory=dict)
 
     # Bookmark (0 = no bookmark, 1-9 = numbered bookmark)
     bookmark: int = 0
@@ -362,6 +363,7 @@ class Cell:
             'input_collapse': self.input_collapse.value,
             'output_collapse': self.output_collapse.value,
             'heading_collapsed': self.heading_collapsed,
+            'attachments': self.attachments,
             'bookmark': self.bookmark,
         }
 
@@ -407,12 +409,18 @@ class Cell:
             input_collapse=CollapseLevel(data.get('input_collapse', 0)),
             output_collapse=CollapseLevel(data.get('output_collapse', 0)),
             heading_collapsed=data.get('heading_collapsed', False),
+            attachments=dict(data.get('attachments') or {}),
             bookmark=data.get('bookmark', 0),
         )
 
     # ========================================================================
     # Jupyter .ipynb serialization
     # ========================================================================
+
+    def saved_attachments(self) -> dict:
+        """Keep detached images available for Undo but out of the saved notebook."""
+        return {name: value for name, value in self.attachments.items()
+                if not name.startswith("dialeng-") or f"attachment:{name}" in self.source}
 
     def to_jupyter_cell(self) -> dict:
         """Convert to Jupyter .ipynb cell format following Solveit conventions."""
@@ -462,6 +470,11 @@ class Cell:
             if self.input_collapse: cell["metadata"]["input_collapse"] = int(self.input_collapse)
             if self.output_collapse: cell["metadata"]["output_collapse"] = int(self.output_collapse)
             if self.llm_execution: cell["metadata"]["dialeng_llm_execution"] = self.llm_execution
+        if cell_type_str in ("note", "prompt"):
+            if self.skipped: cell["metadata"]["skipped"] = True
+            if self.heading_collapsed: cell["metadata"]["heading_collapsed"] = True
+            if self.attachments:
+                cell["attachments"] = self.saved_attachments()
         return cell
 
     @classmethod

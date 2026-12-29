@@ -15,10 +15,13 @@ import httpx
 from .. import utils
 from ..base_provider import BaseLLMProvider, LLMResult, ProviderInfo
 from dialeng.services.openai_codex_auth import get_openai_codex_auth_service
+from dialeng.services.codex_models import selectable_models
 
 logger = logging.getLogger(__name__)
 
 CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex/responses"
+# /models requires a client protocol version even for non-CLI clients.
+CODEX_MODELS_CLIENT_VERSION = "0.144.6"
 CODEX_WEBSOCKET_URL = "wss://chatgpt.com/backend-api/codex/responses"
 WEBSOCKET_BETA = "responses_websockets=2026-02-06"
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
@@ -173,6 +176,18 @@ class OpenAICodexProvider(BaseLLMProvider):
 
     async def refresh_authentication(self) -> bool:
         return bool(await self.auth.get_valid_credentials(force_refresh=True))
+
+    async def list_models(self) -> dict[str, str]:
+        """Use the same subscription and account headers as Prompt execution."""
+        headers = await self._headers()
+        headers["accept"] = "application/json"
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            response = await client.get(
+                CODEX_BASE_URL.removesuffix("/responses") + "/models",
+                headers=headers, params={"client_version": CODEX_MODELS_CLIENT_VERSION},
+            )
+            response.raise_for_status()
+            return selectable_models(response.json())
 
     async def stream(
         self,

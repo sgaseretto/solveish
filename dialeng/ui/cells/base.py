@@ -63,6 +63,10 @@ def CellHeader(cell, notebook_id: str, collapse_controls: list = None):
                    onclick=f"toggleCollapse('{cell.id}')",
                    title="Collapse/Expand (full)"),
             Span(cell.cell_type.upper(), cls=f"cell-badge {cell.cell_type}"),
+            Span(cls="cell-token-count", title="Estimated text tokens · about 4 characters each"),
+            Button("▾", type="button", cls="section-fold", hidden=True,
+                   title="Fold section", data_folded=str(cell.heading_collapsed).lower())
+            if cell.cell_type == "note" else None,
             *state_indicators,
             Span(*meta_info, cls="cell-meta") if meta_info else None,
             Div(*collapse_controls, cls="collapse-controls") if collapse_controls else None,
@@ -89,6 +93,8 @@ def CellHeader(cell, notebook_id: str, collapse_controls: list = None):
             TypeSelect(cell.id, cell.cell_type, notebook_id),
             _run_button(cell, notebook_id),
             _cancel_button(cell, notebook_id),
+            Button("•••", type="button", title="Cell tools", aria_label="Cell tools",
+                   cls="btn btn-sm btn-icon cell-tools-button"),
             Button(ss('arrow-up', sz=14), cls="btn btn-sm btn-icon",
                    hx_post=f"/dialeng/{notebook_id}/cell/{cell.id}/move/up",
                    hx_swap="none", title="Move up"),
@@ -111,9 +117,8 @@ def _run_button(cell, notebook_id: str):
         return None
 
     if cell.cell_type == "prompt":
-        onclick = (f"syncMonacoToTextarea('{cell.id}'); "
-                   f"syncPromptContent('{cell.id}'); "
-                   f"startStreaming('{cell.id}', {str(cell.use_thinking).lower()});")
+        # prompt_stream_start arrives only after pending context edits are saved.
+        onclick = f"syncPromptContent('{cell.id}');"
         onpointerdown = (f"syncMonacoToTextarea('{cell.id}'); "
                          f"syncPromptContent('{cell.id}');")
     else:

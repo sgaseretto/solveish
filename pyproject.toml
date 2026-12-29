@@ -57,6 +57,11 @@ dependencies = [
 
     # nbdev for notebook export
     "nbdev",
+
+    # Cell research, flashcards, and image attachments
+    "ddgs>=9,<10",
+    "genanki>=0.13,<0.14",
+    "pillow>=10",
 ]
 
 [project.scripts]

@@ -167,6 +167,7 @@ def test_settings_routes_return_conflict_and_validation_statuses(tmp_path, monke
         return None
 
     monkeypatch.setattr(appmod, "_activate_settings", no_activation)
+    monkeypatch.setattr(appmod.openai_codex_auth_service, "load_credentials", lambda: None)
     try:
         appmod.set_root_dir(root)
         client = TestClient(appmod.app)

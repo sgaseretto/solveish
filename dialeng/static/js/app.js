@@ -45,6 +45,8 @@ async function pushData(idx, data) {
 // ==================== Global Cell Selection (Event Delegation) ====================
 // Use event delegation on document to ensure cell selection works even when clicking buttons
 document.addEventListener('mousedown', (e) => {
+    // A click between keystrokes starts a new command, even on another editor.
+    lastKey = '';
     const cell = e.target.closest('.cell');
     if (cell) {
         const cellId = cell.id.replace('cell-', '');
@@ -58,12 +60,7 @@ document.addEventListener('mousedown', (e) => {
         // keys are interpreted as cell shortcuts instead of source text.
         if (clickedHeader && !clickedHeaderControl) {
             const activeElement = document.activeElement;
-            const activeCell = activeElement?.closest?.('.cell');
-            const activeCellId = activeCell?.id?.replace('cell-', '');
             if (!finishTextCellEdit(activeElement)) activeElement?.blur?.();
-            if (activeCellId && monacoEditors[activeCellId]) {
-                monacoEditors[activeCellId].trigger('keyboard', 'blur', {});
-            }
         }
         if (cellId && typeof selectCell === 'function') {
             if (e.shiftKey) {
@@ -379,16 +376,37 @@ function initMonacoEditor(cellId, mode = 'python') {
 
     // Sync to hidden textarea on change
     if (textarea) {
-        editor.onDidChangeModelContent(() => {
+        editor.onDidChangeModelContent(event => {
             textarea.value = editor.getValue();
+            // setValue() also runs when applying remote edits.
+            if (event.isFlush) {
+                delete textarea.dataset.editorDirty;
+                return;
+            }
+            textarea.dataset.editorDirty = 'true';
             setNotebookSaveState('modified');
         });
+        editor.onDidBlurEditorText(() => commitMonacoSource(textarea));
     }
 
     // Focus tracking
     editor.onDidFocusEditorText(() => setFocusedCell(cellId));
     const savedViewState = monacoViewStates.get(cellId);
     if (savedViewState) editor.restoreViewState(savedViewState);
+
+    editor.addAction({
+        id: 'dialeng-super-edit-' + cellId,
+        label: 'Super Edit',
+        keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.Semicolon],
+        precondition: 'editorHasSelection && !editorHasMultipleSelections && !editorReadonly',
+        contextMenuGroupId: '1_modification',
+        contextMenuOrder: 1,
+        run: () => {
+            // A context action can run before Monaco's blur commits newly typed code.
+            if (textarea) commitMonacoSource(textarea);
+            return window.cellTools.editSelection(cellId);
+        }
+    });
 
     // Keyboard shortcuts (use addAction to properly override built-in Monaco keybindings)
     // Shift+Enter: run cell and move to next
@@ -464,6 +482,69 @@ function syncMonacoToTextarea(cellId) {
     }
 }
 
+function commitMonacoSource(textarea) {
+    // The hidden HTMX field never receives a native blur from Monaco.
+    if (!textarea.isConnected || !textarea.dataset.editorDirty) return;
+    delete textarea.dataset.editorDirty;
+    htmx.trigger(textarea, 'blur');
+}
+
+// A click can blur an editor and run a different Prompt in the same turn.
+// Track local writes until the server has committed them, including fetch-based
+// edits and HTMX requests whose element may be replaced before completion.
+const pendingNotebookWrites = new Set();
+
+function trackNotebookWrite(request) {
+    const result = request.then(value => value !== false && value?.ok !== false, () => false);
+    pendingNotebookWrites.add(result);
+    result.then(() => pendingNotebookWrites.delete(result));
+    return request;
+}
+
+async function waitForNotebookWrites() {
+    while (pendingNotebookWrites.size) {
+        if ((await Promise.all(pendingNotebookWrites)).includes(false)) {
+            throw new Error('A notebook edit failed. Check the cell and retry.');
+        }
+    }
+}
+
+document.addEventListener('htmx:beforeSend', event => {
+    const {xhr, pathInfo} = event.detail;
+    if (!/\/cell\/[^/?]+(?:\/(?:source|type|move\/(?:up|down)|duplicate|merge-below|clear-output))?$/.test(pathInfo.requestPath)) return;
+    trackNotebookWrite(new Promise(resolve => {
+        xhr.addEventListener('loadend', () => {
+            resolve(xhr.status >= 200 && xhr.status < 300 && !/"status"\s*:\s*"conflict"/.test(xhr.responseText));
+        }, {once: true});
+    }));
+});
+
+document.addEventListener('htmx:confirm', event => {
+    const {elt, path, issueRequest} = event.detail;
+    const save = elt.id === 'save-btn';
+    if (!save && !(path?.endsWith('/run') && elt.closest('.cell')?.dataset.type === 'prompt')) return;
+    if (save) {
+        // Keyboard Save can leave the active editor focused.
+        const active = document.activeElement;
+        if (active?.closest('.cell')) {
+            if (active.closest('.monaco-editor')) {
+                const source = active.closest('.cell').querySelector('textarea[name="source"]');
+                if (source) commitMonacoSource(source);
+            } else {
+                finishTextCellEdit(active);
+            }
+        }
+    }
+    if (!pendingNotebookWrites.size) return;
+    event.preventDefault();
+    if (elt.dataset.waitingForEdits) return;
+    elt.dataset.waitingForEdits = 'true';
+    waitForNotebookWrites().then(() => {
+        if (elt.isConnected) issueRequest(true);
+    }).catch(error => showKernelStatusMessage(error.message, 'error', 6000))
+      .finally(() => { delete elt.dataset.waitingForEdits; });
+});
+
 function getCellSourceForRequest(cellId) {
     const editor = monacoEditors[cellId];
     const model = monacoModels[cellId];
@@ -503,8 +584,9 @@ async function requestCellTypeChange(cellId, cellType) {
             showKernelStatusMessage('The cell changed before its type could be updated. Resynchronizing.', 'warning', 5000);
             await recoverNotebookState(`cell type change failed with HTTP ${response.status}`);
         }
+        return response;
     } finally {
-        setTimeout(() => pendingCellTypeChanges.delete(requestKey), 500);
+        pendingCellTypeChanges.delete(requestKey);
     }
 }
 
@@ -651,6 +733,7 @@ let lastKey = '';
 // Multi-selection state
 let selectedCellIds = new Set();
 let anchorCellId = null;
+let rangeEndCellId = null;
 
 // Cell clipboard
 let cellClipboard = [];
@@ -658,7 +741,7 @@ let clipboardMode = null; // 'cut' or 'copy'
 
 /** Get all .cell elements in DOM order */
 function getOrderedCells() {
-    return Array.from(document.querySelectorAll('#cells .cell'));
+    return Array.from(document.querySelectorAll('#cells > .cell'));
 }
 
 /** Get selected cell IDs in DOM order */
@@ -689,6 +772,7 @@ function _updateSelectionClasses() {
  */
 function selectCell(cellId, {extend = false, toggle = false} = {}) {
     if (!cellId) return;
+    rangeEndCellId = null;
     if (toggle) {
         if (selectedCellIds.has(cellId)) {
             selectedCellIds.delete(cellId);
@@ -706,6 +790,7 @@ function selectCell(cellId, {extend = false, toggle = false} = {}) {
         const anchorIdx = cells.findIndex(c => c.id === `cell-${anchorCellId}`);
         const targetIdx = cells.findIndex(c => c.id === `cell-${cellId}`);
         if (anchorIdx >= 0 && targetIdx >= 0) {
+            rangeEndCellId = cellId;
             const start = Math.min(anchorIdx, targetIdx);
             const end = Math.max(anchorIdx, targetIdx);
             selectedCellIds.clear();
@@ -726,6 +811,7 @@ function selectCell(cellId, {extend = false, toggle = false} = {}) {
 
 /** Select all cells */
 function selectAllCells() {
+    rangeEndCellId = null;
     const cells = getOrderedCells();
     selectedCellIds.clear();
     cells.forEach(c => selectedCellIds.add(c.id.replace('cell-', '')));
@@ -817,7 +903,7 @@ function moveToNextCell(currentCell) {
     // Cells are siblings within #cells, separated by .add-row divs
     let sibling = currentCell.nextElementSibling;
     while (sibling) {
-        if (sibling.classList.contains('cell')) {
+        if (sibling.classList.contains('cell') && !sibling.classList.contains('in-folded-section')) {
             const nextCellId = sibling.id.replace('cell-', '');
             focusNextCell(nextCellId);
             return;
@@ -852,7 +938,7 @@ function completePromptAdvance(cellId, status) {
 
 function createNewCellAtEnd() {
     // Count current cells to determine position
-    const cells = document.querySelectorAll('#cells .cell');
+    const cells = getOrderedCells();
     const position = cells.length;
 
     // Flag: scroll to the next cell inserted via WS cell_add
@@ -875,7 +961,7 @@ function addCellAtRow(btn, nbId, cellType) {
     // This avoids stale hardcoded pos values when cells are added/deleted/moved.
     const addRow = btn.closest('.add-row');
     if (!addRow) return;
-    const allAddRows = document.querySelectorAll('#cells .add-row');
+    const allAddRows = document.querySelectorAll('#cells > .add-row');
     const pos = Array.from(allAddRows).indexOf(addRow);
     if (pos < 0) return;
 
@@ -957,6 +1043,7 @@ function requestCellAdd(cellType, pos = null, options = {}) {
                 ? crypto.randomUUID()
                 : `${Date.now()}-${Math.random().toString(16).slice(2)}`,
         });
+        if (options.initialPrompt) mutation.set('initial_prompt', options.initialPrompt);
         const structureRevision = getCurrentStructureRevision();
         if (Number.isFinite(structureRevision)) {
             mutation.set('expected_structure_revision', String(structureRevision));
@@ -980,7 +1067,7 @@ function requestCellAdd(cellType, pos = null, options = {}) {
     };
     const pending = _cellAddRequestChain.then(execute, execute);
     _cellAddRequestChain = pending.catch(() => {});
-    return pending;
+    return trackNotebookWrite(pending);
 }
 
 function snapshotCellStructure(cellsRoot) {
@@ -1070,13 +1157,7 @@ function reconcileCellStructure({
         return false;
     }
 
-    const fragment = document.createDocumentFragment();
-    fragment.appendChild(leadingAddRow);
-    plan.units.forEach(unit => {
-        fragment.appendChild(unit.cellEl);
-        fragment.appendChild(unit.addRowEl);
-    });
-    cellsRoot.replaceChildren(fragment);
+    window.dialengStructure.apply(cellsRoot, leadingAddRow, plan.units, viewportCell);
 
     insertedCells.forEach(({ cellId }) => {
         const newCell = document.getElementById(`cell-${cellId}`);
@@ -1152,6 +1233,7 @@ function applyCellTypeChange(data) {
 // ==================== Keyboard Shortcuts ====================
 document.addEventListener('keydown', e => {
     const target = e.target;
+    if (target.closest('.cell-tools-dialog')) return;
     const mod = e.ctrlKey || e.metaKey;
     const inMonaco = target.closest('.monaco-editor');
     const inInput = target.tagName === 'TEXTAREA' || target.tagName === 'INPUT' || target.isContentEditable;
@@ -1160,6 +1242,10 @@ document.addEventListener('keydown', e => {
     if (!currentCellId && target.closest('.cell')) {
         currentCellId = target.closest('.cell').id.replace('cell-', '');
     }
+
+    // Reset double-key commands before any navigation or editor early return.
+    const commandKey = e.key === 'Escape' ? e.key : e.key.toLowerCase();
+    if (lastKey !== commandKey || mod || e.altKey || e.repeat) lastKey = '';
 
     // ===== Escape to close sidebars/modals =====
     if (e.key === 'Escape') {
@@ -1231,10 +1317,11 @@ document.addEventListener('keydown', e => {
         const navKeys = {'ArrowUp': -1, 'ArrowDown': 1, 'k': -1, 'j': 1};
         if (navKeys[e.key] !== undefined && !e.altKey) {
             e.preventDefault();
-            const cells = getOrderedCells();
+            const cells = getOrderedCells().filter(cell => !cell.classList.contains('in-folded-section'));
             if (cells.length === 0) return;
-            const currentIdx = anchorCellId
-                ? cells.findIndex(c => c.id === `cell-${anchorCellId}`)
+            const cursor = rangeEndCellId || anchorCellId;
+            const currentIdx = cursor
+                ? cells.findIndex(c => c.id === `cell-${cursor}`)
                 : -1;
             const dir = navKeys[e.key];
             let nextIdx = currentIdx + dir;
@@ -1291,32 +1378,18 @@ document.addEventListener('keydown', e => {
     }
 
     // ===== D D to delete cell (Jupyter style) =====
-    if (e.key === 'd' || e.key === 'D') {
-        if (!inInput && !inMonaco) {
-            const now = Date.now();
-            if (lastKey === 'd' && (now - lastKeyTime) < 500) {
-                // Double D pressed
-                if (currentCellId) {
-                    e.preventDefault();
-                    const cell = document.getElementById(`cell-${currentCellId}`);
-                    if (cell) {
-                        const deleteBtn = cell.querySelector('button[hx-delete]');
-                        if (deleteBtn) deleteBtn.click();
-                    }
-                }
-                lastKey = '';
-                lastKeyTime = 0;
-                return;
-            }
-            lastKey = 'd';
-            lastKeyTime = now;
+    if (commandKey === 'd' && !mod && !e.altKey && !inInput && !inMonaco && !e.repeat) {
+        const now = Date.now();
+        if (lastKey === 'd' && now - lastKeyTime < 500) {
+            e.preventDefault();
+            lastKey = '';
+            document.getElementById(`cell-${currentCellId}`)?.querySelector('button[hx-delete]')?.click();
+            return;
         }
-    } else {
-        // Reset D D sequence on any other key
-        lastKey = '';
-        lastKeyTime = 0;
+        lastKey = 'd';
+        lastKeyTime = now;
     }
-    
+
     // ===== Shift+Enter - Run current cell AND move to next (Jupyter style) =====
     if (e.shiftKey && e.key === 'Enter' && !inMonaco) {
         // Use currentCellId (from getFocusedCellId) or fall back to target's cell
@@ -1374,7 +1447,6 @@ document.addEventListener('keydown', e => {
         }
         // Single Escape - exit edit mode
         if (!finishTextCellEdit(document.activeElement)) document.activeElement?.blur?.();
-        Object.values(monacoEditors).forEach(ed => ed.trigger('keyboard', 'blur', {}));
         lastKey = 'Escape';
         lastKeyTime = now;
     }
@@ -1408,7 +1480,7 @@ document.addEventListener('keydown', e => {
     }
     
     // ===== Ctrl/Cmd+Shift+D or Ctrl/Cmd+Backspace - Delete cell =====
-    if (mod && (e.key === 'Backspace' || (e.shiftKey && e.key === 'D'))) {
+    if (!inInput && !inMonaco && mod && (e.key === 'Backspace' || (e.shiftKey && commandKey === 'd'))) {
         if (currentCellId) {
             e.preventDefault();
             const cell = document.getElementById(`cell-${currentCellId}`);
@@ -1421,7 +1493,7 @@ document.addEventListener('keydown', e => {
     
     // ===== Alt+Up or Ctrl/Cmd+Shift+Up - Move cell up =====
     if ((e.altKey && e.key === 'ArrowUp') || (mod && e.shiftKey && e.key === 'ArrowUp')) {
-        if (currentCellId && !inMonaco) {
+        if (currentCellId && !inInput && !inMonaco) {
             e.preventDefault();
             const cell = document.getElementById(`cell-${currentCellId}`);
             if (cell) {
@@ -1433,7 +1505,7 @@ document.addEventListener('keydown', e => {
     
     // ===== Alt+Down or Ctrl/Cmd+Shift+Down - Move cell down =====
     if ((e.altKey && e.key === 'ArrowDown') || (mod && e.shiftKey && e.key === 'ArrowDown')) {
-        if (currentCellId && !inMonaco) {
+        if (currentCellId && !inInput && !inMonaco) {
             e.preventDefault();
             const cell = document.getElementById(`cell-${currentCellId}`);
             if (cell) {
@@ -1481,13 +1553,7 @@ document.addEventListener('keydown', e => {
         const shortcutType = typeShortcuts[e.key.toUpperCase()];
         if (mod && e.shiftKey && shortcutType && currentCellId) {
             e.preventDefault();
-            syncAllContent(currentCellId);
-            const select = document.querySelector(
-                `#cell-${CSS.escape(currentCellId)} select[name="cell_type"]`,
-            );
-            if (select && select.value !== shortcutType) {
-                requestCellTypeChange(currentCellId, shortcutType);
-            }
+            trackNotebookWrite(requestCellTypeChange(currentCellId, shortcutType));
         }
     }
 
@@ -1506,7 +1572,7 @@ document.addEventListener('keydown', e => {
         // v - Paste after anchor cell
         if (e.key === 'v' && currentCellId) {
             e.preventDefault();
-            _clipboardPaste();
+            trackNotebookWrite(_clipboardPaste());
         }
         // , - Copy cell input to system clipboard
         if (e.key === ',' && currentCellId) {
@@ -1596,34 +1662,15 @@ document.addEventListener('keydown', e => {
         }
 
         // ===== Phase 5: Display shortcuts =====
-        // i - Toggle input collapse (multi-select aware)
-        if (e.key === 'i' && !e.shiftKey && currentCellId) {
+        // cycleCollapseLevel also persists the change.
+        if ((e.key === 'i' || e.key === 'o') && currentCellId) {
             e.preventDefault();
+            const section = e.key === 'i' ? 'input' : 'output';
             const ids = getSelectedCellIds();
-            (ids.length > 0 ? ids : [currentCellId]).forEach(id => {
-                cycleCollapseLevel(id, 'input');
-                fetch(`${nbApiPath()}/cell/${id}/collapse-section`, {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: `section=input&level=${_getNextCollapseLevel(id, 'input')}`
-                });
-            });
-        }
-        // o - Toggle output collapse (multi-select aware)
-        if (e.key === 'o' && !e.shiftKey && currentCellId) {
-            e.preventDefault();
-            const ids = getSelectedCellIds();
-            (ids.length > 0 ? ids : [currentCellId]).forEach(id => {
-                cycleCollapseLevel(id, 'output');
-                fetch(`${nbApiPath()}/cell/${id}/collapse-section`, {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: `section=output&level=${_getNextCollapseLevel(id, 'output')}`
-                });
-            });
+            (ids.length > 0 ? ids : [currentCellId]).forEach(id => cycleCollapseLevel(id, section));
         }
         // s - Save (S S double press)
-        if (e.key === 's' || e.key === 'S') {
+        if (e.key === 's' && !e.shiftKey && !e.repeat) {
             const now = Date.now();
             if (lastKey === 's' && now - lastKeyTime < 500) {
                 e.preventDefault();
@@ -1650,19 +1697,6 @@ document.addEventListener('keydown', e => {
             if (cell && cell.classList.contains('collapsed')) {
                 toggleCollapse(currentCellId);
             }
-        }
-    }
-
-    // ===== Phase 3: Cell type switching (works with mod, any mode) =====
-    if (mod && e.shiftKey && !inInput && !inMonaco && currentCellId) {
-        const typeMap = {'J': 'code', 'K': 'note', 'L': 'prompt', ';': 'raw'};
-        if (typeMap[e.key]) {
-            e.preventDefault();
-            fetch(`${nbApiPath()}/cell/${currentCellId}/type`, {
-                method: 'POST',
-                headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                body: `cell_type=${typeMap[e.key]}`
-            });
         }
     }
 
@@ -1745,10 +1779,10 @@ document.addEventListener('keydown', e => {
 
 // Toggle cell state (skipped, pinned, is_exported) via server endpoint
 function toggleCellState(cellId, property) {
-    fetch(`${nbApiPath()}/cell/${cellId}/toggle/${property}`, {
+    trackNotebookWrite(fetch(`${nbApiPath()}/cell/${cellId}/toggle/${property}`, {
         method: 'POST',
         headers: {'Content-Type': 'application/x-www-form-urlencoded'}
-    });
+    }));
 }
 
 // ==================== Cell Clipboard Helpers ====================
@@ -1763,15 +1797,12 @@ function _clipboardSerialize(mode) {
     cellClipboard = cellIds.map(id => {
         const el = document.getElementById(`cell-${id}`);
         if (!el) return null;
-        // Read source from hidden textarea or Monaco
-        let source = '';
-        const textarea = el.querySelector(`#source-${id}`);
-        if (textarea) source = textarea.value;
-        else if (monacoEditors[id]) source = monacoEditors[id].getValue();
-        // Read output text
-        const outputEl = el.querySelector('.cell-output, .ai-response');
-        const output = outputEl ? outputEl.textContent : '';
-        return { id, type: el.dataset.type, source, output };
+        return {
+            id,
+            type: el.dataset.type || el.dataset.cellType,
+            source: el.querySelector('.unsupported-cell-source')?.textContent ?? getCellSourceForRequest(id),
+            skipped: !!el.querySelector('.cell-header .skipped-indicator'),
+        };
     }).filter(Boolean);
 
     clipboardMode = mode;
@@ -1787,60 +1818,50 @@ function _clipboardSerialize(mode) {
             if (c.type === 'code') return '```python\n' + c.source + '\n```';
             return c.source;
         }).join('\n\n');
-        navigator.clipboard.writeText(md).catch(() => {});
+        navigator.clipboard?.writeText(md).catch(() => {});
     }
 }
 
-/** Paste clipboard cells after anchor */
-async function _clipboardPaste() {
-    if (cellClipboard.length === 0) return;
-    const cells = getOrderedCells();
-    const anchorIdx = anchorCellId
-        ? cells.findIndex(c => c.id === `cell-${anchorCellId}`)
-        : cells.length - 1;
-    const basePos = anchorIdx + 1;
+let pastePending = false;
 
-    for (let i = 0; i < cellClipboard.length; i++) {
-        const item = cellClipboard[i];
-        const pos = basePos + i;
-        // Create cell
-        await requestCellAdd(item.type, pos);
-        // Wait a bit for the WS cell_add to insert the cell
-        await new Promise(r => setTimeout(r, 100));
-        // Find the newly added cell and set its source
-        const newCells = getOrderedCells();
-        if (newCells[pos]) {
-            const newId = newCells[pos].id.replace('cell-', '');
-            await fetch(`${nbApiPath()}/cell/${newId}/source`, {
-                method: 'POST',
-                headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                body: `source=${encodeURIComponent(item.source)}`
-            });
-            // Update Monaco or textarea
-            if (monacoEditors[newId]) {
-                monacoEditors[newId].setValue(item.source);
-            } else {
-                const ta = document.querySelector(`#source-${newId}`);
-                if (ta) ta.value = item.source;
-                // Also update preview if it's a note/prompt
-                const preview = document.querySelector(`#preview-${newId}`);
-                if (preview) preview.innerHTML = renderMarkdown(item.source);
-            }
-        }
+/** Submit the whole selection once. Only the server assigns cell IDs and positions. */
+async function _clipboardPaste() {
+    if (pastePending || !cellClipboard.length || !anchorCellId) return;
+    const clipboard = cellClipboard;
+    const mode = clipboardMode;
+    const anchor = anchorCellId;
+    if (mode === 'cut' && clipboard.some(item => item.id === anchor)) {
+        showKernelStatusMessage('Select a destination outside the cut cells.', 'warning', 4000);
+        return;
     }
-    // If cut, delete originals
-    if (clipboardMode === 'cut') {
-        for (const item of cellClipboard) {
-            const el = document.getElementById(`cell-${item.id}`);
-            if (el) {
-                const deleteBtn = el.querySelector('button[hx-delete]');
-                if (deleteBtn) deleteBtn.click();
-            }
+    const body = new URLSearchParams({
+        mode,
+        clipboard: JSON.stringify(mode === 'cut' ? clipboard.map(item => item.id) : clipboard),
+        operation_id: crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`,
+        expected_structure_revision: String(getCurrentStructureRevision()),
+    });
+    pastePending = true;
+    try {
+        const response = await fetch(`${nbApiPath()}/cell/${encodeURIComponent(anchor)}/paste`, {
+            method: 'POST', body,
+        });
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            if (error.type === 'notebook_revision_conflict') recoverNotebookState('paste conflict');
+            showKernelStatusMessage(error.message || 'Paste failed. Check the selection and try again.', 'warning', 5000);
+            return false;
         }
-        document.querySelectorAll('.cell.cell-cut').forEach(c => c.classList.remove('cell-cut'));
+        if (mode === 'cut' && cellClipboard === clipboard) {
+            document.querySelectorAll('.cell.cell-cut').forEach(c => c.classList.remove('cell-cut'));
+            cellClipboard = [];
+            clipboardMode = null;
+        }
+    } catch {
+        showKernelStatusMessage('Could not confirm paste. Check the notebook before retrying.', 'warning', 5000);
+        return false;
+    } finally {
+        pastePending = false;
     }
-    cellClipboard = [];
-    clipboardMode = null;
 }
 
 /** Copy cell input or output to system clipboard */
@@ -1970,12 +1991,12 @@ function _createShortcutsModal() {
                 [`${mod}+Shift+J`, 'Switch to Code'],
                 [`${mod}+Shift+K`, 'Switch to Note'],
                 [`${mod}+Shift+L`, 'Switch to Prompt'],
-                [`${mod}+Shift+;`, 'Switch to Raw'],
             ]
         },
         {
             title: 'Content',
             shortcuts: [
+                [`${mod}+Shift+;`, 'Super Edit selection or cell'],
                 ['n', 'Edit AI response'],
                 ['w', 'Extract code blocks to cells'],
             ]
@@ -2015,18 +2036,6 @@ function _createShortcutsModal() {
     html += `</div></div>`;
     overlay.innerHTML = html;
     return overlay;
-}
-
-/** Get the current collapse level for a cell section (for persistence after cycling) */
-function _getNextCollapseLevel(cellId, section) {
-    const cell = document.getElementById(`cell-${cellId}`);
-    if (!cell) return 0;
-    const selector = section === 'input' ? '.cell-input' : '.cell-output, .output-section';
-    const el = cell.querySelector(selector);
-    if (!el) return 0;
-    if (el.classList.contains('collapse-summary')) return 0; // was 2, cycled to 0
-    if (el.classList.contains('collapse-scrollable')) return 2; // was 1, cycled to 2
-    return 1; // was 0, cycled to 1
 }
 
 // Sync prompt content before running
@@ -2138,6 +2147,10 @@ function renderMarkdown(text) {
     });
 
     // Inline code
+    text = text.replace(/!\[Image\]\(attachment:(dialeng-[a-f0-9]{32}\.jpg)\)/g,
+        (_, name) => `<img alt="Image" src="${nbApiPath()}/images?filename=${name}">`);
+    text = text.replace(/\[(\d+)\]\((https?:\/\/[^\s<>"'()]+)\)/g,
+        (_, n, url) => `<a class="cell-citation" rel="noopener noreferrer" target="_blank" href="${url}">[${n}]</a>`);
     text = text.replace(/`([^`]+)`/g, '<code>$1</code>');
     // Bold
     text = text.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
@@ -2198,7 +2211,8 @@ async function renderMarkdownServer(text, targetEl) {
         });
         const data = await resp.json();
         if (!targetEl.isConnected || targetEl.dataset.renderVersion !== renderVersion) return;
-        targetEl.innerHTML = data.html;
+        targetEl.innerHTML = data.html.replace(/src="attachment:(dialeng-[a-f0-9]{32}\.jpg)"/g,
+            (_, name) => `src="${nbApiPath()}/images?filename=${name}"`);
         // Add copy buttons and syntax highlighting to code blocks
         targetEl.querySelectorAll('pre').forEach(pre => {
             if (!pre.querySelector('.copy-btn')) {
@@ -2280,7 +2294,7 @@ document.addEventListener('input', function trackPromptResponseDraft(event) {
 document.addEventListener('focusout', function finishBlurredPromptResponse(event) {
     const textarea = event.target;
     if (textarea?.tagName !== 'TEXTAREA' || !textarea.id.startsWith('output-')) return;
-    finishPromptResponseEdit(textarea.id.slice('output-'.length), textarea);
+    trackNotebookWrite(finishPromptResponseEdit(textarea.id.slice('output-'.length), textarea));
 }, true);
 
 // Keep setupPreviewEditing as a no-op for backward compatibility
@@ -2369,7 +2383,7 @@ async function finishPromptResponseEdit(cellId, textarea) {
                 'warning',
                 7000,
             );
-            return;
+            return false;
         }
         promptResponseEditor?.commit(cellId, draft);
     } catch (error) {
@@ -2380,6 +2394,7 @@ async function finishPromptResponseEdit(cellId, textarea) {
             'error',
             8000,
         );
+        return false;
     } finally {
         delete textarea.dataset.responseSaveStarted;
     }
@@ -2400,7 +2415,7 @@ function finishTextCellEdit(element = document.activeElement) {
         htmx.trigger(element, 'blur');
     }
     if (field === 'output') {
-        finishPromptResponseEdit(cellId, element);
+        trackNotebookWrite(finishPromptResponseEdit(cellId, element));
         element.blur();
         return true;
     }
@@ -2482,6 +2497,7 @@ function observeMonacoCell(cellId, mode = 'python') {
 function initCell(cellId) {
     const cell = document.getElementById(`cell-${cellId}`);
     if (!cell) return;
+    window.cellTools?.register(cell);
     
     // Initialize Monaco editor for code and shell cells
     if (cell.dataset.type === 'code') {
@@ -2528,12 +2544,11 @@ function initCell(cellId) {
     cell._abortCtrl = new AbortController();
     const signal = cell._abortCtrl.signal;
 
-    // Track focus - both focusin (for editors/inputs) and click (for cell background)
+    // Pointer selection was already handled on mousedown, including range
+    // and toggle modifiers. Only synthesize selection for keyboard clicks.
     cell.addEventListener('focusin', () => setFocusedCell(cellId), { signal });
     cell.addEventListener('click', (e) => {
-        // Only set focus if clicking directly on cell or its non-interactive children
-        // This allows clicking anywhere on the cell to select it
-        setFocusedCell(cellId);
+        if (e.detail === 0) setFocusedCell(cellId);
     }, { signal });
     setupLargeOutput(cellId);
 }
@@ -2639,12 +2654,11 @@ document.addEventListener('htmx:afterSettle', (e) => {
                 if (streamingCellId === cellId) {
                     finishStreaming(cellId);
                 }
-            } else {
-                // For outerHTML swaps (e.g., createNewCellAtEnd), the target may be
-                // the OLD detached element. Query the live document's #cells instead
-                // to ensure newly added cells are also initialized.
-                const liveTarget = target.isConnected ? target : (document.getElementById('cells') || target);
-                liveTarget.querySelectorAll('.cell').forEach(cell => {
+            } else if (target.isConnected || target.id === 'cells') {
+                // Only a replacement of #cells warrants a full rescan. A status
+                // button or move control can also disappear before this callback.
+                const liveTarget = target.isConnected ? target : document.getElementById('cells');
+                liveTarget?.querySelectorAll('.cell').forEach(cell => {
                     const cellId = cell.id.replace('cell-', '');
                     initCell(cellId);
                 });
@@ -2907,6 +2921,13 @@ function syncLlmSelectors(llm, notebook) {
     const selectedProvider = (llm.providers || []).find(p => p.id === notebook.llm_provider);
     const modelSelect = document.getElementById('model-select');
     if (modelSelect && selectedProvider) {
+        const pending = selectedProvider.id === 'openai_codex' && selectedProvider.validation_state === 'validating';
+        modelSelect.disabled = pending;
+        if (pending) {
+            modelSelect.replaceChildren(new Option('Loading Codex models…', ''));
+            delete modelSelect.dataset.modelSignature;
+            return;
+        }
         const models = selectedProvider.models || [];
         const signature = JSON.stringify(models.map(model => [model.id, model.name]));
         if (modelSelect.dataset.modelSignature !== signature) {
@@ -3036,7 +3057,7 @@ function applyNotebookSnapshot(notebook, previousNotebook = null, llm = null) {
     syncLlmSelectors(llm, notebook);
 
     const modelSelect = document.getElementById('model-select');
-    if (modelSelect) {
+    if (modelSelect && !modelSelect.disabled) {
         const nextModel = notebook.model || '';
         if (modelSelect.value !== nextModel) {
             modelSelect.value = nextModel;
@@ -3458,7 +3479,12 @@ function applySettingsSnapshot(snapshot, {preserveDirty = false} = {}) {
         const control = getSettingControl(path);
         if (!control) return;
         const baselineValue = field.secret ? '' : field.value;
-        if (!(preserveDirty && previousDirty.has(path))) writeSettingControl(control, baselineValue);
+        if (!(preserveDirty && previousDirty.has(path))) {
+            if (path === 'models.defaults.openai_codex' && field.choices?.length) {
+                control.replaceChildren(...field.choices.map(id => new Option(id, id)));
+            }
+            writeSettingControl(control, baselineValue);
+        }
         settingsState.baseline.set(path, baselineValue);
         control.disabled = Boolean(field.managed);
         const source = document.querySelector(`[data-setting-source="${CSS.escape(path)}"]`);
@@ -3622,6 +3648,11 @@ function refreshOutline() {
 function scrollToCell(cellId) {
     const cell = document.getElementById(`cell-${cellId}`);
     if (cell) {
+        if (cell.classList.contains('in-folded-section') && window.cellTools) {
+            window.cellTools.reveal(cell).then(() => cell.scrollIntoView({block: 'start'}))
+                .catch(error => showKernelStatusMessage(error.message, 'error', 6000));
+            return;
+        }
         window.dialengWorkspaceUI?.revealContent();
         cell.scrollIntoView({ behavior: 'smooth', block: 'start' });
         // Add a brief highlight effect
@@ -5331,6 +5362,7 @@ async function showContextInspector(cellId) {
     overlay.classList.add('visible');
     overlay.innerHTML = '<section class="context-inspector"><p>Preparing context inspection…</p></section>';
     try {
+        await waitForNotebookWrites();
         const response = await fetch(`${nbApiPath()}/cell/${cellId}/context`, {cache: 'no-store'});
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const report = await response.json();
@@ -5682,8 +5714,17 @@ function connectWebSocket(notebookId) {
     startKernelStateSync(notebookId);
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     ws = new WebSocket(`${protocol}//${window.location.host}/ws/${notebookId}`);
+    // The heartbeat starts only after open. A stalled handshake can otherwise
+    // leave HTTP edits working while the tab never receives their results.
+    const socket = ws;
+    const openingTimer = setTimeout(() => {
+        if (ws !== socket || socket.readyState !== WebSocket.CONNECTING) return;
+        socket.onerror = null;
+        socket.close();
+    }, 8000);
 
     ws.onopen = function() {
+        clearTimeout(openingTimer);
         console.log('[WS] Connected to notebook:', notebookId);
         _wsReconnectDelay = 1000;  // Reset backoff on successful connection
         // Send join message to register this connection with the notebook
@@ -5734,7 +5775,7 @@ function connectWebSocket(notebookId) {
         } else if (data.type === 'kernel_snapshot') {
             applyKernelSnapshot(data, 'ws');
         } else if (data.type === 'llm_status') {
-            const notebook = getKernelState()?.notebook || {
+            const notebook = {
                 llm_provider: data.selected_provider,
                 model: data.selected_model,
             };
@@ -5768,6 +5809,7 @@ function connectWebSocket(notebookId) {
             cancelledCells.delete(data.cell_id);
             finishStreaming(data.cell_id);
         } else if (data.type === 'prompt_output_update') {
+            window.cellTools?.record(data.cell_id, 'output', data.output);
             console.log('[WS] prompt_output_update received for cell:', data.cell_id, 'version:', data.version);
             // The backend payload is authoritative. Discard any chunk queued
             // for a later animation frame or finishStreaming() can append the
@@ -5876,6 +5918,7 @@ function connectWebSocket(notebookId) {
         // See docs/how_it_works/17_editor_cell_transitions.md for full architecture.
 
         } else if (data.type === 'cell_source_update') {
+            window.cellTools?.record(data.cell_id, 'source', data.source);
             // In-place source update from dialoghelper — no editor destruction (no FOUST).
             // editor.setValue() preserves the Monaco DOM and re-tokenizes in-place.
             const editor = monacoEditors[data.cell_id];
@@ -5925,7 +5968,10 @@ function connectWebSocket(notebookId) {
         } else if (data.type === 'cell_class_update') {
             // Update cell wrapper CSS classes (skipped, pinned, etc) without DOM replacement
             const cellEl = document.getElementById(`cell-${data.cell_id}`);
-            if (cellEl) cellEl.className = data.cls;
+            if (cellEl) {
+                cellEl.className = data.cls;
+                window.cellTools?.scheduleSections();
+            }
         } else if (data.type === 'cell_collapse_update') {
             // Collapse toggle: update CSS classes in-place via setCollapseLevel().
             // Previously used CellViewOOB (full cell replacement → FOUST).
@@ -5935,6 +5981,7 @@ function connectWebSocket(notebookId) {
                 setCollapseLevel(data.cell_id, 'output', data.output_collapse);
 
         } else if (data.type === 'cell_delete') {
+            window.cellTools?.forget(data.cell_id);
             // Granular cell removal: delete one cell + adjacent add-row.
             const cellEl = document.getElementById(`cell-${data.cell_id}`);
 
@@ -5958,6 +6005,9 @@ function connectWebSocket(notebookId) {
 
             destroyMonacoEditor(data.cell_id);
             promptResponseEditor?.remove(data.cell_id);
+            selectedCellIds.delete(data.cell_id);
+            if (rangeEndCellId === data.cell_id) rangeEndCellId = null;
+            if (anchorCellId === data.cell_id) anchorCellId = focusedCellId = null;
             if (!reconcileCellStructure({ orderedIds: data.ordered_cell_ids || [] })) {
                 return;
             }
@@ -5993,7 +6043,7 @@ function connectWebSocket(notebookId) {
             const pendingViewport = consumeStructureViewport();
             if (!reconcileCellStructure({
                 orderedIds: data.ordered_cell_ids || [],
-                insertedCells: [{ cellId: data.cell_id, html: data.html }],
+                insertedCells: [{ cellId: data.cell_id, html: data.html }, ...(data.additional_cells || [])],
                 preserveViewportCellId: pendingViewport?.cellId ?? null,
                 preserveScrollY: pendingViewport?.scrollY ?? null,
             })) {
@@ -6023,7 +6073,8 @@ function connectWebSocket(notebookId) {
     };
 
     ws.onclose = function() {
-        if (window.NOTEBOOK_TERMINAL_STATE) return;
+        clearTimeout(openingTimer);
+        if (ws !== socket || window.NOTEBOOK_TERMINAL_STATE || kernelSetupPageClosing) return;
         stopWebSocketHeartbeat();
         const delay = _wsReconnectDelay + Math.random() * _wsReconnectDelay * 0.2;
         console.log(`[WS] Disconnected, reconnecting in ${Math.round(delay)}ms...`);
@@ -6058,7 +6109,7 @@ if (window.dialengEvents) {
         if (commandPaletteVisible()) refreshCommandCatalog({silent: true});
     });
     window.dialengEvents.register('llm_status', data => {
-        const notebook = getKernelState()?.notebook || {
+        const notebook = {
             llm_provider: data.selected_provider,
             model: data.selected_model,
         };
@@ -7587,6 +7638,7 @@ document.addEventListener('kernel-required', function(e) {
 // ==================== Standalone File Editor ====================
 let fileEditorHeartbeatId = null;
 let fileEditorOwnsLock = false;
+let fileViewRequest = null;
 
 function getDialengClientId() {
     let clientId = sessionStorage.getItem('dialeng-client-id');
@@ -7652,23 +7704,31 @@ async function reloadFileEditorView() {
     const container = document.getElementById('file-editor-container');
     if (!container) return;
 
+    fileViewRequest?.abort();
+    const request = new AbortController();
+    fileViewRequest = request;
     container.innerHTML = '<div class="file-editor-loading">Loading file…</div>';
     const clientId = getDialengClientId();
     try {
         const resp = await fetch(`/dialeng/file/view?path=${encodeURIComponent(window.DIALENG_FILE_PATH)}&client_id=${encodeURIComponent(clientId)}`, {
             headers: {'HX-Request': 'true'},
+            signal: request.signal,
             cache: 'no-store'
         });
         if (!resp.ok) throw new Error(`view failed: ${resp.status}`);
         const fragmentHtml = await resp.text();
+        if (fileViewRequest !== request || request.signal.aborted) return;
         container.innerHTML = fragmentHtml;
         applyFileEditorFragmentState();
     } catch (err) {
+        if (fileViewRequest !== request || request.signal.aborted) return;
         console.error('[FileEditor] Failed to load file view:', err);
         container.innerHTML = '<div class="file-editor-message error"><h3 class="file-editor-message-title">File editor error</h3><p class="file-editor-message-body">Dialeng could not load this file.</p></div>';
         fileEditorOwnsLock = false;
         const saveBtn = document.getElementById('save-btn');
         if (saveBtn) saveBtn.disabled = true;
+    } finally {
+        if (fileViewRequest === request) fileViewRequest = null;
     }
 }
 
@@ -7739,6 +7799,7 @@ function releaseOpenFileLock() {
 }
 
 window.addEventListener('beforeunload', () => {
+    fileViewRequest?.abort();
     releaseOpenFileLock();
 });
 

@@ -54,3 +54,23 @@ def test_context_budget_keeps_pinned_cells_even_when_they_fill_budget(monkeypatc
 
     assert any("pinned context" in content for content in flattened)
     assert not any("recent context" in content for content in flattened)
+
+
+def test_empty_cells_do_not_evict_context_or_generate_empty_code_fences():
+    blanks = [
+        Cell(id=f"empty{i}", cell_type=kind, source="  \n", pinned=i == 0)
+        for i, kind in enumerate(["code", "note", "prompt", "shell"] * 30)
+    ]
+    output_only = _prompt("edited", "")
+    output_only.output = "Kept reply"
+    notebook = SimpleNamespace(id="sparse", path=None, cells=[
+        _note("first", "Keep me"), *blanks, output_only, _prompt("ask", "Question")
+    ])
+    messages = dialoghelper_service.build_context_messages(notebook, "ask")
+    assert messages[0] == {"role": "user", "content": "Keep me"}
+    assert messages[-1] == {"role": "assistant", "content": "Kept reply"}
+    report = dialoghelper_service.get_context_inspection("sparse", "ask")
+    assert [item["cell_id"] for item in report["included_cells"]] == ["first", "edited"]
+    assert len(report["skipped_cells"]) == len(blanks)
+    assert all(item["reason"] == "empty" for item in report["skipped_cells"])
+    assert not report["truncated_cells"]

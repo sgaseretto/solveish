@@ -51,7 +51,7 @@ The kernel status bar lets you select or restart a kernel later.
 For real AI responses, choose an authenticated provider and a model in the
 toolbar, then select a mode such as **Learning**, **Concise**, or **Standard**.
 **Mock** mode lets you try the interface without making an LLM request; its
-responses are demonstrations. Provider setup is covered in the
+responses are demonstrations or excerpts from the local Dialeng guide. Provider setup is covered in the
 [GUI Overview](gui_overview.md#header--toolbar) and the
 [OpenAI Codex setup guide](openai_codex_oauth.md).
 
@@ -138,6 +138,30 @@ autosave is an optional setting. Wait for the saved status before closing the
 app. A saved dialog preserves its cells and results, while live Python
 variables belong to the running kernel.
 
+## Ask a Prompt about Dialeng
+
+Choose a kernel and run **How does a Dialeng dialog work?** in a Prompt.
+Try **How do I move cells in Dialeng?** or **Can a Prompt cell see a hidden,
+pinned Note?** In Mock mode you can read matching sections of the
+[bundled guide](../../dialeng/builtin_skills/dialog-help/guide.md) offline.
+Use a real provider for a tailored answer or follow-up questions. Include
+“Dialeng” in the question to request the guide explicitly.
+
+To check what goes into a request, click **Inspect LLM context** on the
+Prompt header. Move a Note above or below the Prompt, then open the inspector
+again to see how the included cells changed.
+
+## Move and copy cells
+
+Click a cell header outside its controls. Shift-click another header for a
+range. Press `x`, select a destination outside that range, and press `v` to
+move the selection immediately below it. The cells keep their IDs, outputs,
+Prompt replies and flags. Pressing `x` alone leaves them in place.
+
+Use `c` then `v` for fresh cells with the copied inputs. Hidden inputs stay
+hidden. Use **Move up** or **Move down** for a one-place change. Save to keep
+the new order on disk.
+
 ## Keep document order and execution order straight
 
 The order on the page tells a reader how to follow your work and determines
@@ -162,8 +186,13 @@ eligible cells **above** the Prompt, then adds the current prompt. This includes
 notes, code and its recorded output, and earlier prompt/response pairs. Edits
 to earlier prompts or AI responses therefore affect later requests.
 
-There is a size limit, so a long dialog does not send every earlier cell:
+You can type code and click **Run** on a later Prompt to ask about it without
+executing the code. Dialeng saves the source before building the request.
+Run the Code cell itself if you also want the AI to see its result.
 
+- Empty Code, Note, Prompt and Shell cells with no output use no space in the
+  context window. **Inspect LLM context** lists them as skipped with reason
+  `empty`. Filling one makes it eligible again.
 - **Hidden** cells are excluded from ordinary notebook context. Hiding a cell
   does not delete it or clear anything it previously created in Python.
 - **Pinned** cells above the Prompt are retained when older unpinned cells fall
@@ -209,3 +238,90 @@ the project's [CRAFT and template setup](../how_it_works/16_craft_template_autor
 For a tour of every control, see the [GUI Overview](gui_overview.md).
 For the implementation behind these behaviors, read
 [How a Dialog Works](../how_it_works/00_dialog_overview.md).
+
+## Cell tools
+
+Open **•••** in a cell header. The available commands depend on the cell
+type. A **~ N tok** badge estimates the length of the input and text output
+using about four characters per token. Images, system instructions, provider
+tokenization and context filtering can all change the actual usage. The
+Prompt inspector explains which earlier cells are eligible.
+
+### Organize a long dialog
+
+Start a Note with a Markdown heading such as `## Training`. Click the arrow
+beside the token badge to fold the following cells up to the next heading of
+the same or a higher level. Nested headings keep their fold state. A folded
+heading shows the number of cells and estimated text tokens underneath it.
+**Select section** selects the heading and its contents for copying or moving.
+
+Folding changes the view and is saved with the notebook. It leaves the AI
+context intact. Use **Toggle AI visibility** on individual cells to exclude
+them from later Prompts.
+
+### Edit with a model
+
+Select text in a Code cell or Note, right-click inside the selection and
+choose **Super Edit**. For a keyboard shortcut, press `Cmd+Shift+;` on macOS
+or `Ctrl+Shift+;` on Windows and Linux. The shortcut and the **•••** menu
+use the whole input when nothing is selected.
+
+Notes support both the rendered preview and Markdown editor. If Dialeng
+cannot match the selection to the Markdown source, it opens the editor.
+Select the exact source there and try again. Use Shift+right-click for
+the browser's usual menu.
+
+Describe the change you want.
+Choose **Preview edit**, review the editable replacement and click **Apply
+edit**. The configured model receives the cell, selection, instruction and
+eligible earlier context. Previewing uses the model. It does not execute the
+result. Choose a connected provider and a mode other than Mock.
+
+- **Undo edit** and **Redo edit** step through the last 40 committed changes
+  to this cell's source and Prompt replies, including changes received from
+  another tab. In command mode use Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z. While
+  typing, the editor handles undo. Reloading clears the tab's history. These
+  actions cannot restore deleted cells, kernel state or previous Code outputs.
+- **Quick continuation** (Ctrl/Cmd+Shift+.) inserts and runs a follow-up Prompt
+  after the selected cell or folded section. It uses the normal Prompt model,
+  tools and context. It may consume model credits.
+- **Prefill response** on a Prompt asks for a continuation and keeps the
+  supplied opening in the saved answer. This is an instruction to the model
+  for one run. A provider may still repeat or paraphrase the opening.
+
+### Use images and a second window
+
+Paste an image while editing a Note or Prompt, or choose **Attach image**.
+**Capture screen** opens the browser's screen picker and captures one frame.
+Review the preview before choosing **Attach to cell**. Cancel closes the
+preview without saving. On supported browsers, screen capture requires
+localhost or a secure connection.
+
+Images are converted to compressed JPEG, stored in the notebook and shared
+with collaborators. They can reach a vision-capable provider through the
+current Prompt or earlier visible context. To remove one, delete the entire
+`![Image](attachment:...)` reference and save the notebook.
+
+**Live pop-out** displays a read-only mirror of a Note, reply or output.
+Leave the original tab open. Interactive scripts do not run in the mirror.
+
+### Search and cite
+
+In a Note or Prompt choose **Web research**. Enter a query and click **Search**.
+[DDGS](https://pypi.org/project/ddgs/) can send the query to multiple search
+engines. Only the text you entered is used as the query. Search availability
+and throttling depend on those engines.
+
+Open the source links to verify them, select relevant results and click
+**Insert selected citations**. This appends numbered links and excerpts.
+In a Prompt, the inserted text asks the model to cite claims when you run it.
+The excerpts are search snippets. The app does not download the full pages
+or independently check the generated claims.
+
+### Make flashcards
+
+Choose **Anki cards** on a Prompt, Note or Code cell. For several cards,
+select the cells first and open the menu on one of them. Review each front
+and back, enter a deck name and click **Download .apkg**. Import the package
+into Anki. Cards contain plain text. Keep the deck name and front stable
+when updating an answer. This export runs locally without Anki credentials.

@@ -26,6 +26,50 @@ The supported deployment remains one Dialeng ASGI worker. Runtime state is
 process-local by design. Starting multiple workers is unsupported until a
 shared coordination backend is introduced.
 
+### Local HTTP connections
+
+During a long Prompt, the streaming request can keep one connection active
+while Uvicorn closes other idle connections after five seconds. In Chromium
+we observed reuse of an expired socket for a conditional request for
+`app.js`. The HTML arrived, but the script request never reached the app.
+An idle connection can also stall Save before navigation starts.
+
+`LoopbackHTTPMiddleware` sends `Connection: close` on direct HTTP/1.1
+responses to `127.0.0.1` and `::1`. This costs a new local TCP connection
+per request. It leaves WebSockets, HTTP/2, remote clients and requests with
+forwarding headers alone. The server sends the complete response body before
+closing the connection.
+
+```mermaid
+sequenceDiagram
+    participant Browser
+    participant Dialeng
+    Browser->>Dialeng: Save after a long Prompt
+    Dialeng-->>Browser: Save result and explicit connection close
+    Browser->>Dialeng: Reload on a fresh connection
+    Dialeng-->>Browser: Notebook HTML
+    Browser->>Dialeng: Revalidate app.js with If-None-Match
+    Dialeng-->>Browser: 304 when unchanged
+    Browser->>Dialeng: Reconnect notebook WebSocket
+```
+
+The Starlette `StaticFiles` mount for `/static` precedes the generic file
+route that FastHTML registers. This lets the browser reuse cached script and
+stylesheet bodies when their validators match. Changed files return HTTP 200
+with the new contents.
+
+The delayed `htmx:afterSettle` handler in `app.js` initializes cells inside
+the swap target. If the old `#cells` container was replaced, it looks up the
+new container. A detached status or Move button can also disappear before
+the callback runs. Those controls no longer trigger a full notebook scan,
+which would schedule a new Markdown request per populated Note.
+
+The [Chromium benchmark](../../benchmarks/README.md#local-http-connections-in-chromium)
+compares fresh connections with reuse on mixed dialogs. It measures reloads,
+Note edits, structural changes and saves, and checks the persisted notebook.
+Its long idle timeout isolates the cost of opening connections during active
+editing. The slow Prompt browser regression covers expired sockets separately.
+
 ## 2. Non-Blocking Startup
 
 Startup performs only local configuration and credential discovery before the
@@ -95,10 +139,23 @@ Deletion tombstones prevent stale tabs from implicitly recreating deleted
 notebooks. Queue completion callbacks also verify that the notebook and target
 cell still exist before committing output.
 
+The browser pastes through one revision-checked `POST /dialeng/{nb_id}/cell/{cid}/paste`.
+`cid` identifies the destination. `NotebookMutationService.paste_after` validates
+the whole selection before changing order. A cut relocates existing objects by
+ID. A copy creates cells from source snapshots. The server broadcasts one
+`cell_move` or `cell_add` event with the resulting order. Multi-cell copies
+carry extra rendered fragments in `additional_cells`, so the browser can insert
+all cells and add rows together.
+
 ## 4. Revisioned WebSocket Protocol
 
 Normal state propagation is WebSocket-first. Periodic full kernel snapshots are
 not requested while the connection is healthy.
+
+Before the heartbeat starts, an eight-second opening deadline closes a socket
+that remains in `CONNECTING`. The normal reconnect path rejoins with the
+browser's revisions. A mismatch triggers recovery for changes committed while
+the connection was unavailable.
 
 Protocol events contain:
 
@@ -238,7 +295,10 @@ rewrite:
   and merge behavior while routes own transport side effects;
 - `notebook_client.js` owns revision/event-ID bookkeeping;
 - `event_dispatcher.js` provides independently testable event routing;
-- `structure_controller.js` validates backend-authored order before DOM work;
+- `structure_controller.js` validates backend-authored order and applies
+  [incremental DOM updates](17_editor_cell_transitions.md#structural-invariant).
+  The [Chromium comparison](../../benchmarks/README.md#incremental-cell-updates-in-chromium)
+  isolates this step from HTTP connection policy changes.
 - `execution_ui.js` provides bounded frame batching for streamed prompt text;
 - `notifications.js` owns toast timing and bounded status history;
 - `browser_diagnostics.js` owns content-free browser measurements.
@@ -252,12 +312,16 @@ than extending global dictionaries or the WebSocket conditional chain.
 
 ### Prompt context
 
-Normalized context blocks are cached by cell ID, version, type, skipped state,
-and pinned state. Editing one cell invalidates only that block. Dynamic Python
+Normalized context blocks are cached by live cell identity, cell ID, version,
+type, skipped state and pinned state. A weak reference checks the owner even
+when copies and reloads share serialized IDs and versions. Budget calculations
+reuse the converted messages. Only selected messages need a defensive copy.
+Editing one cell invalidates only that block. Dynamic Python
 variable and expression injection remains outside the cache and executes for
 every prompt.
 
-The context inspector reports included, skipped, truncated, and dynamic cells,
+The context inspector rebuilds the selection on each request and parses
+references from that transcript and the current Prompt. It reports included, skipped, truncated, and dynamic cells,
 image counts, CRAFT contributions, and a token estimate without exposing
 credentials or hidden model reasoning.
 

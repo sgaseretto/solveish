@@ -44,6 +44,10 @@ class ProviderStatus:
     capabilities: List[str]
     validation_state: str = "ready"
 
+    def refresh_models(self) -> None:
+        """Update choices without repeating unrelated authentication probes."""
+        self.models = _provider_models(self.id)
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.id,

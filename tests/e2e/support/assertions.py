@@ -81,3 +81,40 @@ def edit_prompt_output(page: Page, cell_id: str, value: str) -> None:
     with page.expect_response(lambda response: response.url.endswith(f"/{cell_id}/output")):
         textarea.blur()
     expect(cell.locator(".ai-preview")).to_contain_text(value)
+
+
+def edit_note(page, cid, text, *, blur=True):
+    source = page.locator(f"#source-{cid}")
+    if not source.is_visible():
+        page.locator(f"#preview-{cid}").dblclick()
+    source.fill(text)
+    if blur:
+        with page.expect_response(lambda r: r.url.endswith(f"/{cid}/source")) as saved:
+            source.press("Escape")
+        assert saved.value.ok
+        expect(page.locator(f"#preview-{cid}")).to_contain_text(text)
+
+
+def add_cell_at(page, pos, kind):
+    before = cell_ids(page)
+    row = page.locator("#cells > .add-row").nth(pos)
+    row.get_by_role("button", name=kind, exact=True).click()
+    expect_cell_count(page, len(before) + 1)
+    after = cell_ids(page)
+    assert after[:pos] + after[pos + 1:] == before
+    return after[pos]
+
+
+def move_cell(page, cid, direction):
+    ids = cell_ids(page)
+    target = ids.index(cid) + (1 if direction == "down" else -1)
+    ids.remove(cid)
+    ids.insert(target, cid)
+    page.locator(f"#cell-{cid} button[title='Move {direction}']").click()
+    expect(page.locator("#cells > .cell").nth(target)).to_have_id(f"cell-{cid}")
+    assert cell_ids(page) == ids
+
+
+def delete_cell(page, cid):
+    page.locator(f"#cell-{cid} .btn-delete").click()
+    expect(page.locator(f"#cell-{cid}")).to_have_count(0)

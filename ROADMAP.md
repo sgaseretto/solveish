@@ -63,7 +63,8 @@ diagnostics, and fault testing, see the
 
 ### 💾 Enhanced Persistence
 - [ ] Auto-save with configurable interval
-- [ ] Undo/redo history
+- [x] Per-cell text undo and redo in the current tab
+- [ ] Undo and redo structural changes such as deleting cells
 - [ ] Version history for notebooks
 - [ ] SQLite backend option (FastLite)
 - [ ] Export to multiple formats (.py, .md, .html)
@@ -206,7 +207,7 @@ We welcome contributions! Here's how you can help:
 ### Medium Complexity
 - [ ] Implement a new LLM provider
 - [ ] Add a new cell type
-- [ ] Implement undo/redo
+- [ ] Extend per-cell undo and redo to notebook structure
 - [x] Add theme support ✅ v0.3.0
 
 ### Advanced

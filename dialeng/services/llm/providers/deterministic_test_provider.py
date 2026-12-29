@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from typing import Any, AsyncIterator, Dict, List
 
@@ -39,7 +40,7 @@ class DeterministicTestProvider(BaseLLMProvider):
         config: Any,
         cancel_event: Any = None,
     ) -> AsyncIterator[Dict]:
-        del context_messages, system_prompt, config
+        del system_prompt, config
         if model == "e2e-error":
             yield {"type": "error", "content": "Deterministic E2E provider error"}
             return
@@ -50,6 +51,9 @@ class DeterministicTestProvider(BaseLLMProvider):
             yield {"type": "thinking_end"}
 
         response = f"E2E response: {prompt}"
+        if prompt == "E2E echo context":
+            # Exercise the actual provider boundary, independently of the inspector.
+            response = json.dumps(context_messages)
         delay = 0.08 if model == "e2e-slow" else 0
         emitted = 0
         for offset in range(0, len(response), 4):

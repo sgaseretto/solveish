@@ -39,13 +39,14 @@ def test_real_openai_codex_minimal_stream():
     async def run():
         provider = OpenAICodexProvider()
         await provider.initialize()
+        model = os.environ.get("DIALENG_EXTERNAL_OPENAI_MODEL") or next(iter(await provider.list_models()))
         return [
             event
             async for event in provider.stream(
                 "Reply with exactly DIALENG_OK.",
                 [],
                 "Follow the user's instruction exactly.",
-                os.environ.get("DIALENG_EXTERNAL_OPENAI_MODEL", "gpt-5.4"),
+                model,
                 False,
                 get_config(),
             )

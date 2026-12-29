@@ -20,11 +20,13 @@ Automated modules map to this guide as follows:
 
 | Automated module | Covered manual areas |
 | --- | --- |
-| `test_cell_mutations.py` | Type transitions and structural operations |
+| `test_cell_mutations.py` | Type transitions, structural operations and node identity during long moves |
+| `test_cell_tools.py` | Heading folds, token estimates, undo and redo, AI edits and continuations, prefills, images, screen capture, live windows, citations and Anki export |
 | `test_prompt_providers.py` | Mock run, provider/model switch, rerun |
 | `test_shift_enter_navigation.py` | Long-notebook focus and trailing cells |
 | `test_prompt_editing.py` | Repeated prompt input/output context edits |
-| `test_collaboration.py` | Two-tab source, output, and structure convergence |
+| `test_prompt_context.py` | Provider messages, inspector, sparse dialogs, editor saves and cross-tab moves |
+| `test_collaboration.py` | Two-tab convergence and preservation of an active draft and text selection during remote moves |
 | `test_kernel_lifecycle.py` | Attach, restart, process death, WebSocket reconnect |
 | `test_notebook_deletion.py` | Deleting a notebook open in multiple tabs |
 | `test_rich_outputs.py` | HTML, JSON, and image MIME rendering |
@@ -33,6 +35,11 @@ See [Browser E2E Testing](../how_it_works/22_browser_e2e_testing.md) for fixture
 fault-injection, CI, and failure-artifact details. Continue to use the manual
 matrix for exploratory combinations, visual judgment, and real Colab/provider
 validation.
+
+When changing how the browser applies cell order, run the
+[paired Chromium benchmark](../../benchmarks/README.md#incremental-cell-updates-in-chromium).
+Check the timing of the complete add, move and delete sequence as well as the
+time spent applying each WebSocket update.
 
 ## Test Isolation
 
@@ -151,6 +158,12 @@ remaining tab.
 5. Merge adjacent Code cells with `Shift+M`.
 6. Delete a newly added final cell with `D D`.
 7. Delete the final remaining cell and confirm an empty notebook is valid.
+8. Shift-click a range, copy it, and paste after another cell. Check both tabs
+   for the copied inputs and one add row per gap.
+9. Cut a completed Prompt with `x`, paste below a different cell, and save.
+   Verify its ID and reply survived in the saved file.
+10. Select text in a Prompt editor and press Ctrl+Backspace. Only text should
+    change. Exit edit mode and press `s` twice quickly to save.
 
 Expected: boundary moves are no-ops. Round trips restore the exact ID order.
 Duplicate/copy preserve type and source. Merge joins source once and removes
@@ -241,6 +254,17 @@ and a deliberately unsupported widget MIME bundle.
 12. Run a Prompt in Mock mode, switch to Concise or Standard, select another
     authenticated provider/model, and rerun the same cell with Shift+Enter.
 13. Repeat the same Prompt several times after completion and after cancellation.
+14. Put one marker Note above a Prompt and one below. Ask for the marker
+    values in order. Rerun after inserting a Note, moving it, moving the
+    Prompt and deleting a Note. Check the exact order and exclusions each time.
+15. Add a burst of empty Code, Note and Prompt cells. Fill a few, clear one,
+    then delete a mix of filled and empty cells. Check the inspector and rerun
+    after saving and reloading. Empty cells should consume no context slots.
+16. Run a Prompt for longer than five seconds, then save and reload immediately
+    with the browser cache enabled. Verify the answer persists and delete a
+    temporary cell to check that the WebSocket reconnected. Repeat after an
+    idle pause. Run the local regression without external credentials using
+    `uv run pytest -q tests/e2e/test_prompt_providers.py -k idle_connections`.
 
 Expected: input and editable output are independent, synchronize across tabs,
 and never reset each other. Tool steps are shown separately from the final

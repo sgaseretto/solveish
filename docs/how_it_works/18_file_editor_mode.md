@@ -46,6 +46,10 @@ File mode uses dedicated routes in [`dialeng/app.py`](../../dialeng/app.py):
 - `POST /dialeng/file/release`
   - releases the lease on unload/navigation
 
+The browser aborts a pending file view request when another load starts or
+the user leaves the page. Only the latest request can install the editor
+fragment or display a load error.
+
 Notebook files still go through notebook mode:
 
 - explorer links for `.ipynb` still point to `/dialeng/?name=...`

@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Cell tools
+
+- Fold nested Markdown heading sections, select their cells and see approximate text token counts in cell headers. Folding preserves Prompt context.
+- Preview and apply Super Edits to a selection or an entire input. Right-click selected text in a Code cell, rendered Note or Markdown editor. Show the Super Edit shortcut in both menus and the shortcut guide, and prevent a pending save from invalidating an edit to newly typed code.
+- Undo and redo committed text edits and Prompt replies per cell during the current tab session.
+- Insert and run a follow-up Prompt with Quick continuation or give a Prompt an opening for its next reply.
+- Attach images and screen captures to Notes and Prompts. Save attachments in the notebook and include referenced images in eligible model context.
+- Mirror a cell in a read-only live window, insert selected DDGS search excerpts with numbered links and export reviewed flashcards as an Anki package.
+
+### Local notebook reloads
+
+- Prevent Save and reload requests from hanging on expired local HTTP/1.1 connections after a long Prompt. Revalidate unchanged scripts and styles with HTTP 304.
+- Cover slow Prompt execution, save, reload, and editing through the reconnected WebSocket in Chromium.
+- Avoid refreshing every Note preview when the kernel status changes or a cell is deleted immediately after a move.
+- Add a repeatable Chromium benchmark comparing fresh local HTTP connections with reuse while reloading and editing large dialogs.
+
+### Dialog editing and Prompt help
+
+- Update cells and add rows incrementally after server-confirmed adds, moves and deletions. Preserve active editors during remote moves and compare performance against the previous full rebuild in Chromium.
+- Keep blank cells out of the Prompt context budget and preserve repeated text in structured replies.
+- Commit unrun Code and Shell edits when leaving Monaco. Wait for pending notebook edits before running or inspecting a Prompt and before saving. Reset double-key shortcuts on clicks between edits.
+- Exercise mixed empty cells, reordered notes, edited replies, two-tab moves and delayed saves in Chromium. Verify the changing context with live Codex and a deterministic test provider.
+- Discover selectable Codex models for the connected account. Preserve supported notebook choices and use the account's preferred available model when the project default is unavailable.
+- Answer questions about Dialeng with a bundled guide across providers, a Codex `dialog-help` skill and local help in Mock mode.
+- Move cut cells without losing outputs or IDs. Paste copied inputs in a single revision-checked operation and preserve hidden status.
+- Preserve multi-cell selections, protect text editors from cell deletion and movement, and send one mutation per type or collapse shortcut. Restore double-key save and cancel commands.
+- Isolate cached Prompt messages across notebook copies and reloads. Keep all eligible pins and recent context in long dialogs, reduce repeated conversion and copying, and refresh the context inspector after edits.
+- Retry stalled WebSocket handshakes, cancel superseded file views and expose Codex reconnection after a rejected token refresh.
+- Add browser and service tests for editing, persistence, collaboration, recovery, authentication and Prompt help. Update guides and implementation references.
+
 ### Workspace Sidebar State
 
 - Preserve panel selection and Files location/scroll per workspace and browser tab, plus collapsed Outline sections and scroll per notebook, with bounded, versioned session storage and safe storage-failure fallback

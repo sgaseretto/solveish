@@ -82,6 +82,24 @@ def parse_prompt(text: str) -> Tuple[List[str], List[str]]:
     return _unique_preserve_order(expressions), _unique_preserve_order(functions)
 
 
+def parse_prompt_context(prompt: str, messages: list[dict]) -> tuple[list[str], list[str]]:
+    """Collect references from the current prompt and eligible transcript text."""
+    expressions, tools = parse_prompt(prompt)
+    for message in messages:
+        content = message.get("content", "")
+        if isinstance(content, list):
+            content = " ".join(
+                block.get("text", "")
+                for block in content
+                if isinstance(block, dict) and block.get("type") == "text"
+            )
+        if isinstance(content, str) and content:
+            refs, targets = parse_prompt(content)
+            expressions.extend(refs)
+            tools.extend(targets)
+    return _unique_preserve_order(expressions), _unique_preserve_order(tools)
+
+
 def has_special_syntax(text: str) -> bool:
     """
     Check if text contains $` or &` syntax.

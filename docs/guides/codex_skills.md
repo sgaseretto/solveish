@@ -5,6 +5,13 @@ project-owned skills from `.agents/skills/` and `.dialeng/skills/`. Skills are
 available to OpenAI Codex prompt cells and are not enabled for Claude providers
 in this release.
 
+The built-in `dialog-help` skill lets Codex retrieve the
+[Dialeng guide](../../dialeng/builtin_skills/dialog-help/guide.md) with
+`read_skill("dialog-help", "guide.md")`. Separately, core Prompt help uses a
+fixed copy of this packaged reference across providers. Disabling or overriding
+the Codex skill only affects skill discovery and tool access. Project files
+never supply the core help text.
+
 For matching frontmatter names, precedence is:
 
 1. `.dialeng/skills/`: Dialeng-specific project overrides.

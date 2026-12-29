@@ -75,7 +75,11 @@ The Colab smoke test validates authentication and assignment listing without
 allocating a new runtime. Full manual CPU/GPU attach tests remain in the Colab
 guides because they consume external quota.
 
-The Codex suite starts a normal isolated Dialeng server without the deterministic
-provider. It validates direct streaming and the browser prompt flow for context
-edits, images, kernel-defined tools, project skills, save/reload persistence,
-browser console errors, and redacted server diagnostics.
+The Codex suite starts an isolated Dialeng server with the connected account.
+Its notebooks retain a static project default so accounts with different model
+access exercise automatic selection. The browser waits for discovery, checks the
+toolbar against the provider inventory and verifies the selected model in saved
+Prompt diagnostics. One two-request scenario reviews a Super Edit, applies it
+and verifies that a prefilled reply uses the revised Note. The suite also
+covers direct streaming, Dialeng help, context edits, images, kernel-defined
+tools, project skills, browser console errors and redacted server diagnostics.

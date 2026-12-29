@@ -14,6 +14,7 @@ import re
 import copy
 import logging
 import time
+import weakref
 from collections import defaultdict, OrderedDict
 from typing import List, Dict, Optional, Tuple, Any
 from xml.sax.saxutils import escape as xml_escape
@@ -32,12 +33,13 @@ _clipboards: Dict[str, List[Dict]] = defaultdict(list)
 _change_logs: Dict[str, List[Dict]] = defaultdict(list)
 
 _CONTEXT_CELL_CACHE_MAX = 2048
-_context_cell_cache: OrderedDict[tuple, tuple[List[Dict], int]] = OrderedDict()
+_context_cell_cache: OrderedDict[tuple, tuple[weakref.ReferenceType, List[Dict], int]] = OrderedDict()
 _context_reports: OrderedDict[tuple[str, str], Dict] = OrderedDict()
 
 
 def _cell_context_cache_key(cell) -> tuple:
     return (
+        id(cell),
         cell.id,
         cell.version,
         str(cell.cell_type),
@@ -49,13 +51,15 @@ def _cell_context_cache_key(cell) -> tuple:
 def _cached_cell_messages(cell) -> tuple[List[Dict], int]:
     key = _cell_context_cache_key(cell)
     cached = _context_cell_cache.get(key)
-    if cached is not None:
+    # Saved IDs and versions can repeat in copies and after reload. Check the
+    # live owner as Python can also recycle object addresses after collection.
+    if cached is not None and cached[0]() is cell:
         _context_cell_cache.move_to_end(key)
         performance_monitor.increment("prompt.context_cell_cache.hit")
-        return copy.deepcopy(cached[0]), cached[1]
+        return cached[1], cached[2]
     messages = cell_to_messages(cell)
-    estimated_chars = estimate_cell_context_chars(cell)
-    _context_cell_cache[key] = (copy.deepcopy(messages), estimated_chars)
+    estimated_chars = _messages_budget(messages)
+    _context_cell_cache[key] = (weakref.ref(cell), messages, estimated_chars)
     _context_cell_cache.move_to_end(key)
     while len(_context_cell_cache) > _CONTEXT_CELL_CACHE_MAX:
         _context_cell_cache.popitem(last=False)
@@ -120,13 +124,12 @@ def _message_content_char_budget(content: Any) -> int:
 
 def estimate_cell_context_chars(cell) -> int:
     """Estimate how much context budget a cell consumes once converted to messages."""
-    from dialeng.core.dispatch import cell_to_llm_messages
+    return _messages_budget(cell_to_messages(cell))
 
-    total = 0
-    for msg in cell_to_llm_messages(cell):
-        total += _message_content_char_budget(msg.get("content", ""))
-        total += 32  # role / formatting overhead
-    return total
+
+def _messages_budget(messages: List[Dict]) -> int:
+    # Include role and formatting overhead once per message.
+    return sum(_message_content_char_budget(msg.get("content", "")) + 32 for msg in messages)
 
 
 def find_msgs(
@@ -152,7 +155,6 @@ def find_msgs(
 
     Used by:
     - find_msgs_ endpoint
-    - build_context_messages (to find pinned cells and window cells)
 
     Args:
         notebook: Notebook object with cells list
@@ -645,8 +647,8 @@ def _build_context_messages(notebook, current_cell_id: str) -> List[Dict]:
     Build LLM context messages using dialoghelper functions.
 
     Strategy:
-    1. Use find_msgs() to get pinned cells (always included)
-    2. Use find_msgs() to get recent non-pinned cells before the current prompt
+    1. Select all visible cells before the current prompt
+    2. Separate pinned cells from ordinary candidates
     3. Keep pinned cells regardless of budget, then fit newest non-pinned cells
        into the remaining approximate character budget
     4. Sort all cells by original index to maintain chronological order
@@ -669,28 +671,21 @@ def _build_context_messages(notebook, current_cell_id: str) -> List[Dict]:
 
     logger.info(f"build_context_messages: Current cell is at index {current_idx}")
 
-    # 1. Find pinned cells before current (using find_msgs)
-    # Keep (index, cell) tuples to preserve order information
-    pinned_results = find_msgs(
-        notebook,
-        pinned_only=True,
-        skipped=False,  # Exclude skipped cells
-        before_idx=current_idx
-    )
-    pinned_indices = {idx for idx, _ in pinned_results}
-    logger.info(f"build_context_messages: Found {len(pinned_results)} pinned cells")
-
-    # 2. Find non-pinned, non-skipped cells before current
-    non_pinned_results = find_msgs(
-        notebook,
-        pinned_only=False,
-        skipped=False,
-        before_idx=current_idx,
-        limit=1000  # Get all, we'll budget later
-    )
-    # Filter out pinned cells (already included) - keep (index, cell) tuples
-    non_pinned_tuples = [(idx, cell) for idx, cell in non_pinned_results if idx not in pinned_indices]
-    logger.info(f"build_context_messages: Found {len(non_pinned_tuples)} non-pinned cells")
+    # Search result limits would discard the newest cells of long dialogs.
+    pinned_results = []
+    non_pinned_tuples = []
+    skipped_cells = []
+    for idx, cell in enumerate(notebook.cells[:current_idx]):
+        if cell.skipped:
+            skipped_cells.append({"cell_id": cell.id, "index": idx, "reason": "skipped"})
+        elif (str(cell.cell_type) in {"note", "code", "prompt", "shell"}
+              and not (cell.source or "").strip() and not cell.outputs):
+            # Filter before code fences are added and before counting the window.
+            skipped_cells.append({"cell_id": cell.id, "index": idx, "reason": "empty"})
+        elif cell.pinned:
+            pinned_results.append((idx, cell))
+        else:
+            non_pinned_tuples.append((idx, cell))
 
     # 3. Calculate size-aware window. Pinned cells are preserved even if they
     # consume most of the budget; recent non-pinned cells fill the remainder.
@@ -701,11 +696,11 @@ def _build_context_messages(notebook, current_cell_id: str) -> List[Dict]:
 
     if remaining_budget > 0:
         for idx, cell in reversed(non_pinned_tuples):
+            if len(window_tuples) >= MAX_CONTEXT_CELLS:
+                break
             cell_budget = _cached_cell_messages(cell)[1]
             if window_tuples and used_budget + cell_budget > remaining_budget:
                 continue
-            if len(window_tuples) >= MAX_CONTEXT_CELLS:
-                break
             window_tuples.append((idx, cell))
             used_budget += cell_budget
             if used_budget >= remaining_budget:
@@ -728,14 +723,12 @@ def _build_context_messages(notebook, current_cell_id: str) -> List[Dict]:
 
     # 5. Convert to messages (in chronological order)
     messages = []
+    message_counts = {}
     for idx, cell in all_tuples:
         cell_messages, _ = _cached_cell_messages(cell)
-        messages.extend(cell_messages)
-        # Log each cell being included
-        logger.info(f"build_context_messages: Cell[{idx}] type={cell.cell_type} id={cell.id}")
-        logger.info(f"  source: {cell.source[:80]}..." if len(cell.source) > 80 else f"  source: {cell.source}")
-        logger.info(f"  output: {cell.output[:80]}..." if cell.output and len(cell.output) > 80 else f"  output: {cell.output}")
-        logger.info(f"  -> {len(cell_messages)} messages")
+        # Keep the cache private. Extensions and providers may mutate their copy.
+        messages.extend(copy.deepcopy(cell_messages))
+        message_counts[idx] = len(cell_messages)
 
     # 6. Prepend CRAFT.ipynb context (note/prompt cells from CRAFT files)
     craft_message_count = 0
@@ -762,7 +755,8 @@ def _build_context_messages(notebook, current_cell_id: str) -> List[Dict]:
     context_chars = 0
     for message in messages:
         content = message.get("content", "")
-        context_chars += _message_content_char_budget(content)
+        content_chars = _message_content_char_budget(content)
+        context_chars += content_chars
         if isinstance(content, list):
             for block in content:
                 if not isinstance(block, dict):
@@ -772,15 +766,10 @@ def _build_context_messages(notebook, current_cell_id: str) -> List[Dict]:
                     image_bytes += len(str(block.get("source") or block.get("image_url") or ""))
         message_summaries.append({
             "role": message.get("role", "user"),
-            "content_chars": _message_content_char_budget(content),
+            "content_chars": content_chars,
         })
 
     included_indices = {idx for idx, _ in all_tuples}
-    skipped_cells = [
-        {"cell_id": cell.id, "index": idx, "reason": "skipped"}
-        for idx, cell in enumerate(notebook.cells[:current_idx])
-        if cell.skipped
-    ]
     truncated_cells = [
         {"cell_id": cell.id, "index": idx, "reason": "context_budget"}
         for idx, cell in non_pinned_tuples
@@ -796,7 +785,7 @@ def _build_context_messages(notebook, current_cell_id: str) -> List[Dict]:
                 "index": idx,
                 "cell_type": str(cell.cell_type),
                 "pinned": bool(cell.pinned),
-                "message_count": len(_cached_cell_messages(cell)[0]),
+                "message_count": message_counts[idx],
             }
             for idx, cell in all_tuples
         ],

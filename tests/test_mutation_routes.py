@@ -504,3 +504,46 @@ def test_code_note_prompt_add_delete_sequence_keeps_revisions_consistent(tmp_pat
     finally:
         appmod.runtime_registry.clear_runtime("demo", lifecycle=appmod.LifecycleState.STOPPED)
         appmod.set_root_dir(previous_root)
+
+
+def test_context_inspector_follows_paste_and_excludes_hidden_references(tmp_path):
+    _write_notebook(tmp_path / "inspect.ipynb")
+    previous_root = appmod.NOTEBOOKS_DIR
+    try:
+        appmod.set_root_dir(tmp_path)
+        notebook = appmod.get_notebook("inspect")
+        notebook.cells = [
+            appmod.Cell(id="hidden", cell_type="note", skipped=True, source="$`private` &`secret`"),
+            appmod.Cell(id="ask", cell_type="prompt", source="$`current`"),
+            appmod.Cell(id="one", cell_type="note", source="$`x`"),
+            appmod.Cell(id="two", cell_type="note", source="&`f`", pinned=True),
+        ]
+        client = TestClient(appmod.app)
+        base = "/dialeng/inspect/cell"
+        before = client.get(f"{base}/ask/context").json()
+        assert before["included_cells"] == []
+        assert before["dynamic_expressions"] == ["current"]
+        assert before["declared_tools"] == []
+
+        params = {"mode": "cut", "clipboard": json.dumps(["one", "two"]),
+                  "operation_id": "move", "expected_structure_revision": 0}
+        for _ in range(2):
+            assert client.post(f"{base}/hidden/paste", data=params).is_success
+        after = client.get(f"{base}/ask/context").json()
+        assert [item["cell_id"] for item in after["included_cells"]] == ["one", "two"]
+        assert after["included_cells"][-1]["pinned"]
+        assert after["dynamic_expressions"] == ["current", "x"]
+        assert after["declared_tools"] == ["f"]
+
+        stale = client.post(f"{base}/ask/paste", data={**params, "operation_id": "stale"})
+        assert stale.status_code == 409
+        for mode, items in [
+            ("cut", ["one", "missing"]), ("cut", ["one", "one"]), ("cut", ["ask"]),
+            ("copy", [{"type": "note", "source": "new"}, {"type": "note"}]),
+        ]:
+            invalid = client.post(f"{base}/ask/paste", data={"mode": mode, "clipboard": json.dumps(items)})
+            assert invalid.status_code == 400
+        assert [cell.id for cell in notebook.cells] == ["hidden", "one", "two", "ask"]
+    finally:
+        appmod.runtime_registry.clear_runtime("inspect", lifecycle=appmod.LifecycleState.STOPPED)
+        appmod.set_root_dir(previous_root)

@@ -23,6 +23,8 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 
+from .codex_models import CodexModelCatalog
+
 logger = logging.getLogger(__name__)
 
 CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
@@ -104,10 +106,12 @@ class OpenAICodexAuthService:
         self.auth_path = auth_path or Path.home() / ".dialeng" / "auth.json"
         self.pending: Optional[PendingOAuthFlow] = None
         self._refresh_lock = asyncio.Lock()
+        self.model_catalog = CodexModelCatalog()
         self._callback_server: Optional[HTTPServer] = None
         self._callback_payload: Optional[tuple[str, str, str]] = None
         self._callback_lock = threading.Lock()
         self.last_error: Optional[str] = None
+        self._rejected_refresh: bytes | None = None
 
     def _read_auth_file(self) -> dict[str, Any]:
         try:
@@ -174,8 +178,11 @@ class OpenAICodexAuthService:
         stored.pop("source", None)
         data["openai_codex"] = stored
         self._write_auth_file(data)
+        self._rejected_refresh = None
+        self.last_error = None
 
     def logout(self) -> bool:
+        self.model_catalog.clear()
         data = self._read_auth_file()
         removed = data.pop("openai_codex", None) is not None
         if data:
@@ -184,13 +191,20 @@ class OpenAICodexAuthService:
             self.auth_path.unlink(missing_ok=True)
         self.pending = None
         self.last_error = None
+        self._rejected_refresh = None
         self._stop_callback_server()
         return removed
 
+    def _usable(self, credentials: OpenAICodexCredentials | None) -> bool:
+        if not credentials:
+            return False
+        if self._rejected_refresh and self._rejected_refresh == hashlib.sha256(credentials.refresh.encode()).digest():
+            return False
+        return bool(not credentials.expired() or credentials.refresh)
+
     @property
     def is_authenticated(self) -> bool:
-        credentials = self.load_credentials()
-        return bool(credentials and (not credentials.expired() or credentials.refresh))
+        return self._usable(self.load_credentials())
 
     def status(self) -> dict[str, Any]:
         credentials = self.load_credentials()
@@ -201,7 +215,7 @@ class OpenAICodexAuthService:
             self._stop_callback_server()
         return {
             "provider": "openai_codex",
-            "authenticated": bool(credentials and (not credentials.expired() or credentials.refresh)),
+            "authenticated": self._usable(credentials),
             "source": credentials.source if credentials else "none",
             "account_id": credentials.account_id if credentials else None,
             "expires_at": credentials.expires_at if credentials else None,
@@ -320,6 +334,7 @@ class OpenAICodexAuthService:
             raise ValueError("Missing authorization code")
         credentials = await self._exchange_code(code, pending.verifier)
         self.save_credentials(credentials)
+        self.model_catalog.clear()
         self.pending = None
         self.last_error = None
         self._stop_callback_server()
@@ -358,19 +373,21 @@ class OpenAICodexAuthService:
 
     async def get_valid_credentials(self, force_refresh: bool = False) -> Optional[OpenAICodexCredentials]:
         credentials = self.load_credentials()
-        if not credentials:
+        if not credentials or not self._usable(credentials):
             return None
-        if credentials.source.startswith("env:"):
-            return None if credentials.expired() else credentials
-        if not force_refresh and not credentials.expired():
+        if credentials.source.startswith("env:") or (not force_refresh and not credentials.expired()):
             return credentials
         if not credentials.refresh:
             return None
         async with self._refresh_lock:
             latest = self.load_credentials()
-            if latest and not force_refresh and not latest.expired():
+            if not latest or not self._usable(latest):
+                return None
+            if not force_refresh and not latest.expired():
                 return latest
-            refresh_token = (latest or credentials).refresh
+            refresh_token = latest.refresh
+            if not refresh_token:
+                return None
             async with httpx.AsyncClient(timeout=30.0) as client:
                 response = await client.post(TOKEN_URL, data={
                     "grant_type": "refresh_token",
@@ -379,6 +396,15 @@ class OpenAICodexAuthService:
                 }, headers={"Content-Type": "application/x-www-form-urlencoded"})
             if response.status_code != 200:
                 self.last_error = f"OpenAI token refresh failed ({response.status_code})"
+                if response.status_code in (400, 401, 403):
+                    # Keep the stored file intact. A rejected refresh should
+                    # expose Connect again, without disabling a future login.
+                    from dialeng.services.credential_service import reset_credential_cache
+
+                    self._rejected_refresh = hashlib.sha256(refresh_token.encode()).digest()
+                    self.model_catalog.clear()
+                    self.last_error += ". Reconnect OpenAI Codex in Settings."
+                    reset_credential_cache()
                 return None
             refreshed = self._credentials_from_token_response(
                 response.json(), fallback_refresh=refresh_token

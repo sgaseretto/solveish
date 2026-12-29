@@ -54,3 +54,29 @@ def test_kernel_attach_restart_terminate_and_reconnect(page, e2e_server):
     with page.expect_response(lambda response: response.url.endswith("/kernel/restart")):
         page.locator("button[title='Restart kernel']").click()
     expect(page.locator("#kernel-dot")).to_have_attribute("title", "Kernel: idle", timeout=20_000)
+
+
+def test_stalled_first_connection_recovers_missed_add(page, e2e_server):
+    # Stall just the first handshake. A normal retry must join with the old
+    # revisions and recover the add that was accepted while disconnected.
+    page.add_init_script("""
+        const NativeSocket = window.WebSocket;
+        let first = true;
+        window.WebSocket = new Proxy(NativeSocket, {
+            construct(target, args) {
+                if (!first) return new NativeSocket(...args);
+                first = false;
+                return {
+                    readyState: NativeSocket.CONNECTING,
+                    close() { this.onclose?.(); },
+                };
+            },
+        });
+    """)
+    open_notebook(page, e2e_server["base_url"], "mutations")
+    with page.expect_response(lambda res: "/cell/add?" in res.url) as added:
+        page.locator("#cells > .add-row").first.get_by_role("button", name="Prompt").click()
+    assert added.value.ok
+    expect(page.locator("#cells > .cell")).to_have_count(4, timeout=18_000)
+    expect(page.locator("#cells > .cell").first).to_have_attribute("data-type", "prompt")
+    expect(page.locator("#cells > .add-row")).to_have_count(5)

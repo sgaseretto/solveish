@@ -7,6 +7,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 
 from .base_provider import BaseLLMProvider
 from .constants import SYSTEM_PROMPTS
+from .dialog_help import with_dialog_help
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +114,7 @@ class LLMService:
             async for item in provider.stream(
                 prompt=prompt,
                 context_messages=context_messages,
-                system_prompt=system_prompt,
+                system_prompt=with_dialog_help(system_prompt, prompt),
                 model=api_model,
                 use_thinking=use_thinking,
                 config=config,
@@ -139,25 +140,12 @@ class LLMService:
         provider_id: Optional[str] = None,
         cancel_event: Any = None,
     ) -> AsyncIterator[Dict]:
-        from dialeng.services.prompt_parser import parse_prompt, substitute_variables
+        from dialeng.services.prompt_parser import parse_prompt_context, substitute_variables
         from dialeng.services.tool_registry import get_tool_registry
 
         try:
             provider_id, provider = await self._get_provider(provider_id)
-            var_names, func_names = parse_prompt(prompt)
-            for message in context_messages:
-                content = message.get("content", "")
-                if isinstance(content, list):
-                    content = " ".join(
-                        block.get("text", "")
-                        for block in content
-                        if isinstance(block, dict) and block.get("type") == "text"
-                    )
-                if not content:
-                    continue
-                context_vars, context_funcs = parse_prompt(content)
-                var_names.extend(name for name in context_vars if name not in var_names)
-                func_names.extend(name for name in context_funcs if name not in func_names)
+            var_names, func_names = parse_prompt_context(prompt, context_messages)
 
             processed_prompt = prompt
             if var_names and kernel:
@@ -238,7 +226,7 @@ class LLMService:
                 async for item in provider.stream_with_tools(
                     prompt=processed_prompt,
                     context_messages=context_messages,
-                    system_prompt=system_prompt,
+                    system_prompt=with_dialog_help(system_prompt, prompt),
                     model=api_model,
                     use_thinking=use_thinking,
                     config=config,

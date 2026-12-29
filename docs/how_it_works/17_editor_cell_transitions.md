@@ -22,6 +22,13 @@ This document describes how Monaco editors behave during cell lifecycle events (
 - **Ctrl/Cmd+Enter** runs the cell and keeps focus on it
 - **Ctrl/Cmd+S** saves the notebook
 
+Header pointer selection happens on `mousedown`. A subsequent click preserves
+Shift ranges and Ctrl/Cmd toggles. Shift+Arrow extends from the current range
+endpoint while keeping the original anchor. Type shortcuts use the same
+version-checked request for every transition, and collapse shortcuts let
+`cycleCollapseLevel` persist the level once. Move and delete shortcuts yield
+to text editors so Ctrl/Cmd+Backspace edits text safely.
+
 ### Running Cells
 - While executing, the cell shows a running indicator and streams output
 - When execution completes, **only the output and header** are updated
@@ -327,6 +334,34 @@ The resulting structural WebSocket event inserts and focuses that new cell.
 Prompt and code run responses both use `hx_swap="none"`; streamed/OOB output
 updates do not replace the whole cell or alter local focus.
 
+### Edits immediately before a Prompt
+
+Monaco writes through a hidden textarea. When a user edits code and leaves
+the editor, Dialeng triggers that field's HTMX blur handler. Keyboard Save
+also commits the focused editor. A remote `setValue()` requires no new write.
+
+```mermaid
+sequenceDiagram
+    participant Editor
+    participant Browser
+    participant Server
+    Editor->>Browser: Leave an edited cell
+    Browser->>Server: Send versioned edit
+    Editor->>Browser: Click Run on a later Prompt
+    Browser->>Browser: Defer the request while writes are pending
+    Server-->>Browser: Confirm edit
+    Browser->>Server: Run Prompt
+    Server->>Server: Build context in notebook order
+    Server-->>Browser: Start stream and deliver reply
+```
+
+`trackNotebookWrite` registers HTMX cell writes and fetch requests such as
+edited replies and visibility changes. The inspector, Prompt Run and Save
+wait for those writes. An unsuccessful pending edit stops the dependent
+action. The server's `prompt_stream_start` starts the generating indicator.
+Completed text is preserved verbatim because similar JSON rows and repeated
+passages can be intentional.
+
 ### Run Control Lifecycle
 
 Run and Cancel controls are updated by one idempotent client helper rather than
@@ -349,11 +384,13 @@ Collapse toggling sends a `cell_collapse_update` JSON message. The client-side `
 
 ### Cell Delete
 
-Deletion sends a `cell_delete` JSON message with the updated `ordered_cell_ids`. The client disposes the deleted cell's Monaco editor, then reconciles the full cell/add-row structure from the backend order instead of heuristically removing one nearby `.add-row`.
+Deletion sends a `cell_delete` JSON message with the updated `ordered_cell_ids`. The client disposes the deleted cell's Monaco editor. After validating the order, the controller removes the obsolete cell and its trailing add row. Deleting the final cell leaves the leading add row available.
 
 ### Cell Move
 
-Move sends a `cell_move` JSON message with the backend-authoritative `ordered_cell_ids` list. The client snapshots the current `cell + trailing .add-row` units first, then rebuilds `#cells` from that stable snapshot in the exact backend order.
+Move sends a `cell_move` JSON message with the backend-authoritative `ordered_cell_ids` list. The client snapshots each cell and its trailing add row. `StructureController.plan` checks the complete order for duplicate IDs and missing units before `apply` changes any nodes.
+
+The controller walks from the end for downward moves and from the start for upward moves. It skips siblings already in place. This allows a long cut and paste to move the selected nodes while leaving the intervening cells attached. It uses `moveBefore` for existing nodes when available and falls back to `insertBefore`. If a child contains focus, the two passes meet at that child and leave it in place. This preserves text selection even when another tab moves the active cell.
 
 This is stricter than the earlier adjacent-swap approach:
 
@@ -380,7 +417,7 @@ Add, delete, and move now share one invariant:
 
 - the backend notebook list is the sole source of truth for cell order
 - structural WebSocket messages always carry `ordered_cell_ids`
-- the browser reconciles the entire `#cells` structure from a stable snapshot of existing cells plus any newly provided cell HTML
+- the browser checks the entire order, then updates only mismatched nodes using the snapshot and any new FastHTML fragments
 - structural HTTP responses are empty, so the initiating tab does not mix HTMX swaps with WebSocket structure updates
 - structural adds preserve the user's current viewport context by anchoring on the focused or nearby visible cell
 - last-cell `Shift+Enter` keeps that same viewport anchor during the structural add, then reveals the newly inserted cell with a minimal `scrollIntoView({block: 'nearest'})` adjustment before focusing its editor
@@ -390,8 +427,11 @@ flowchart LR
     A["Backend notebook state"] --> B["ordered_cell_ids payload"]
     B --> C["Browser snapshot existing cell units"]
     C --> D["Merge inserted cell HTML if needed"]
-    D --> E["replaceChildren(fragment)"]
-    E --> F["Editors preserved for untouched cells"]
+    D --> E{"Complete and unique order?"}
+    E -->|No| R["Reload authoritative state"]
+    E -->|Yes| F["Remove obsolete nodes and place mismatched siblings"]
+    F --> G["Process new cells and add rows with HTMX"]
+    G --> H["Restore the viewport anchor"]
 ```
 
 ### Prompt Cell Completion
@@ -418,3 +458,76 @@ The initiating tab still uses `hx_swap="none"` for the type selector. That keeps
 - every tab, including the one that triggered the change, applies the same replacement path
 
 That avoids mixing a local HTMX swap on one tab with an OOB replacement on the others.
+
+## Cell tools
+
+See the [user guide](../guides/how_to_use_a_dialog.md#cell-tools) for shortcuts
+and examples. FastHTML renders header controls. `cell_tools.js` delegates
+events from the document so new cells and headers replaced by HTMX work
+without binding handlers again.
+
+```mermaid
+flowchart LR
+    Editor[Editor or reviewed replacement] --> Check[Check text and cell version]
+    History[Per-cell undo or redo] --> Check
+    Check --> Route[Source or reply route]
+    Route --> Broadcast[Server update]
+    Broadcast --> Stack[Record acknowledged edit in each tab]
+    Broadcast --> View[Refresh preview, estimate and live window]
+    View --> Fold[Recompute section ranges if needed]
+```
+
+### Presentation and history
+
+- The tab tracks the last 40 committed changes across source and Prompt output
+  for each cell ID. An acknowledged undo moves the entry to the redo stack.
+  A new edit clears redo. Removing a cell, changing its type or reloading
+  clears its history. Text editors retain their own undo behavior while focused.
+- A stack of Markdown heading levels bounds each section in document order.
+  The browser hides descendants and their preceding add rows with CSS.
+  The server stores `heading_collapsed` and broadcasts `cell_heading_update`.
+  A fold never changes context eligibility. The outline can reveal a target
+  by expanding its ancestors.
+- Header estimates divide input and textual output length by four and round
+  up. A folded section sums its descendants' estimates. The browser batches
+  changes and reuses cached levels and estimates when the structure changes.
+- Live windows mirror rendered content in a sandboxed iframe. The opener
+  removes embedded controls and scripts and sets a restrictive content
+  security policy. Closing the originating tab ends live updates.
+
+### Prompts and external data
+
+- Monaco registers a Super Edit context action on each notebook editor for
+  a single selection. It commits pending typing and captures the selected
+  offsets before opening the shared preview. The context action requires a
+  selection even if the menu loses focus.
+- The Note context menu snapshots the textarea selection or maps a rendered
+  range to the same occurrence in the source. If the number of occurrences
+  differs or Markdown syntax interrupts the match, it opens the editor for
+  explicit selection. Shift+right-click bypasses the custom menu.
+- The Super Edit shortcut explicitly commits pending Monaco input before
+  opening the dialog. A blur save may update the cell version while the
+  dialog opens. Preview rechecks the original text and records the version
+  used by Apply, which still checks both text and version.
+- Super Edit uses the selected provider with the cell text, selection,
+  instruction and preceding context. It runs the context and request
+  extension hooks and requests a text proposal without notebook tool calls.
+  Applying the proposal checks the original cell version and text.
+- Quick continuation inserts a Prompt through the usual add route, reads
+  its ID from `X-Dialeng-Cell` and invokes its Run control. A response
+  prefill travels with one run as `response_prefix`. Dialeng asks for the
+  continuation and preserves the prefix in the completed reply.
+- The browser converts uploads, clipboard images and single-frame captures
+  to bounded JPEGs. The image route verifies the version and decodes the
+  image with Pillow before appending a content-addressed Markdown reference.
+  Jupyter attachments persist with the cell. Saving omits unreferenced
+  Dialeng images. Only referenced images enter eligible multimodal messages.
+- The research route runs DDGS in a worker thread using the explicit query.
+  The browser inserts only selected excerpts and numbered HTTP(S) links.
+  The Anki route uses genanki to package escaped text in a temporary directory.
+  Deck name and card front determine the note GUID.
+
+Run `uv run pytest tests/test_cell_tools.py tests/e2e/test_cell_tools.py`
+to check serialization, provider input, browser interactions and exports.
+The browser tests use a deterministic provider, fixed search results and a
+canvas stream for screen capture.

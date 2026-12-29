@@ -206,6 +206,13 @@ class DialengConfig:
     # Raw config for reference
     raw_config: Dict[str, Any] = field(default_factory=dict)
 
+    def _codex_models(self) -> dict[str, str]:
+        from .openai_codex_auth import get_openai_codex_auth_service
+
+        if not self.openai_codex_enabled or os.environ.get("DIALENG_E2E") == "1":
+            return {}
+        return get_openai_codex_auth_service().model_catalog.models
+
     def get_default_model(self, backend: Optional[str] = None) -> str:
         """Get the default model ID for a given backend.
 
@@ -216,6 +223,9 @@ class DialengConfig:
             The default model ID for the specified backend.
         """
         backend = self.provider_backend(backend)
+        if backend == "openai_codex" and (models := self._codex_models()):
+            preferred = self.get_api_model_name(self.default_models.get(backend, ""), backend)
+            return preferred if preferred in models else next(iter(models))
         if backend and backend in self.default_models:
             return self.default_models[backend]
 
@@ -238,6 +248,10 @@ class DialengConfig:
         backend = self.provider_backend(provider)
         if not backend:
             return list(self.available_models)
+        if backend == "openai_codex" and (models := self._codex_models()):
+            known = {m.id: m.capabilities for m in self.available_models}
+            return [ModelConfig(slug, name, [backend], known.get(slug, []))
+                    for slug, name in models.items()]
         return [m for m in self.available_models if not m.providers or backend in m.providers]
 
     def get_model_choices(self, provider: Optional[str] = None) -> List[tuple]:
@@ -246,7 +260,9 @@ class DialengConfig:
 
     def validate_model(self, provider: Optional[str], model_id: Optional[str]) -> str:
         """Return a compatible model ID, falling back to the provider default."""
-        valid = {m.id for m in self.get_models_for_provider(provider)}
+        if provider == "openai_codex" and model_id and self._codex_models():
+            model_id = self.get_api_model_name(model_id, provider)
+        valid = [m.id for m in self.get_models_for_provider(provider)]
         if model_id and model_id in valid:
             return model_id
         default = self.get_default_model(provider)
@@ -270,6 +286,8 @@ class DialengConfig:
         if backend == "bedrock":
             return self.bedrock_map.get(model_id, model_id)
         elif backend == "openai_codex":
+            if model_id in self._codex_models():
+                return model_id
             return self.openai_codex_map.get(model_id, model_id)
         raise ValueError(f"Unsupported LLM backend: {backend}")
 

@@ -440,7 +440,7 @@ def SettingsSidebar(config: DialengConfig):
                                   "Default model when using AWS Bedrock"),
                     SettingSelect("OpenAI Codex Model", "models.defaults.openai_codex",
                                   config.get_model_choices("openai_codex"),
-                                  config.default_models.get("openai_codex", "gpt-5.4"),
+                                  config.get_default_model("openai_codex"),
                                   "Default model for an OpenAI Codex subscription"),
                     SettingSelect("Default Dialog Mode", "modes.default", mode_options, config.default_mode,
                                   "Default mode when opening a notebook"),

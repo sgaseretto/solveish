@@ -82,3 +82,31 @@ def test_refresh_response_can_reuse_or_rotate_refresh_token():
     )
     assert reused.refresh == "old"
     assert rotated.refresh == "new"
+
+
+@pytest.mark.parametrize("status_code,retryable", [(401, False), (400, False), (503, True)])
+def test_refresh_failure_and_reconnection(tmp_path, monkeypatch, status_code, retryable):
+    import asyncio
+    import httpx
+
+    monkeypatch.delenv("DIALENG_OPENAI_CODEX_ACCESS_TOKEN", raising=False)
+    service = OpenAICodexAuthService(tmp_path / "auth.json")
+    service.save_credentials(OpenAICodexCredentials(_jwt(), "old", time.time() - 1, "acct_test"))
+    calls = []
+
+    async def reject(self, url, **kwargs):
+        calls.append(url)
+        return httpx.Response(status_code)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", reject)
+    assert service.status()["authenticated"]
+    assert asyncio.run(service.get_valid_credentials()) is None
+    assert service.status()["authenticated"] is retryable
+    assert service.is_authenticated is retryable
+    assert asyncio.run(service.get_valid_credentials()) is None
+    assert len(calls) == (2 if retryable else 1)
+    assert service.load_credentials().refresh == "old"
+
+    service.save_credentials(OpenAICodexCredentials(_jwt(), "new", time.time() + 3600, "acct_test"))
+    assert service.status()["authenticated"]
+    assert service.status()["error"] is None

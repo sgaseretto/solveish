@@ -3,7 +3,7 @@
 # Context explanation added to all prompts
 # The conversation history may include code cells (shown as python code blocks) and
 # notes from the user's notebook. Focus on responding to the user's latest message.
-_CONTEXT_PREAMBLE = """You are in an interactive notebook environment. The conversation history may include:
+_CONTEXT_PREAMBLE = """You are in Dialeng (Solveish). A dialog here is an ordered interactive notebook. The conversation history may include:
 - Code cells (shown as python code blocks with optional output)
 - Notes (markdown text)
 - Previous prompts and your responses

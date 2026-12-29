@@ -179,7 +179,7 @@ The `services/dialoghelper_service.py` module provides core functions used by bo
 | Function | Purpose | Used By |
 |----------|---------|---------|
 | `get_msg_idx(notebook, msgid)` | Find cell index by ID | Endpoints, Context |
-| `find_msgs(notebook, ...)` | Search cells by criteria | Endpoints, Context |
+| `find_msgs(notebook, ...)` | Search cells by criteria | Endpoints |
 | `read_msg(notebook, ...)` | Read cell content with options | Endpoints |
 | `cell_to_dict(cell)` | Convert cell for JSON | Endpoints |
 | `build_context_messages(notebook, cell_id)` | Build LLM context | LLM Service |
@@ -663,29 +663,22 @@ DialogHelper functions return **flat** AttrDict objects (not nested). Available 
 
 ### How Context Building Uses These Functions
 
-When a prompt cell executes, `build_context_messages()` is called:
-
-```python
-def build_context_messages(notebook, current_cell_id):
-    current_idx = get_msg_idx(notebook, current_cell_id)
-
-    # 1. Find pinned cells (using find_msgs)
-    pinned = find_msgs(notebook, pinned_only=True, skipped=False, before_idx=current_idx)
-
-    # 2. Find window cells (non-pinned, non-skipped)
-    window = find_msgs(notebook, pinned_only=False, skipped=False, before_idx=current_idx)
-
-    # 3. Combine up to 25 cells total
-    # Pinned first, then most recent non-pinned to fill remaining slots
-    ...
-```
+`build_context_messages()` uses `get_msg_idx()` to locate the current Prompt.
+It scans all earlier cells once, separating hidden cells, blank cells, eligible
+pins and ordinary candidates. Blank built-in cells with no outputs are marked
+`empty` before counting cells or converting code into fenced Markdown. This
+preserves output-only cells and leaves custom converters in control of their
+own content. The scan avoids applying the result limit of `find_msgs()`
+to context selection. After budgeting for pins, it selects recent candidates
+and restores document order. See [How a Dialog Works](00_dialog_overview.md)
+for the character and cell limits.
 
 ## Cell Properties Mapping
 
 | dialoghelper | Dialeng | Description |
 |--------------|--------------|-------------|
 | `msg_type` | `cell_type` | code, note, prompt |
-| `pinned` | `pinned` | Always included in LLM context |
+| `pinned` | `pinned` | Retained when visible and above the current Prompt |
 | `skipped` | `skipped` | Excluded from LLM context |
 | `i_collapsed` | `input_collapse` | Input collapse state (0-2) |
 | `o_collapsed` | `output_collapse` | Output collapse state (0-2) |

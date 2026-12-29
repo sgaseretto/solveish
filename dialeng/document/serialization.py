@@ -45,22 +45,28 @@ def _cell_to_jupyter(cell: Cell) -> dict:
 
     elif cell.cell_type == CellType.NOTE:
         return {
+            **({"attachments": cell.saved_attachments()} if cell.attachments else {}),
             'cell_type': 'markdown',
             'source': cell.source,
             'metadata': {
                 'id': cell.id,
                 'solveit_note': True,
+                'heading_collapsed': cell.heading_collapsed,
+                'skipped': cell.skipped,
+                'pinned': cell.pinned,
                 'collapsed': cell.collapsed,
             }
         }
 
     elif cell.cell_type == CellType.PROMPT:
         return {
+            **({"attachments": cell.saved_attachments()} if cell.attachments else {}),
             'cell_type': 'markdown',
             'source': join_prompt_content(cell.source, cell.output),
             'metadata': {
                 'id': cell.id,
                 'solveit_ai': True,
+                'skipped': cell.skipped,
                 'use_thinking': cell.use_thinking,
                 'collapsed': cell.collapsed,
                 'pinned': cell.pinned,
@@ -192,6 +198,7 @@ def _jupyter_to_cell(jcell: dict, index: int = 0) -> Cell:
         input_collapse=CollapseLevel(metadata.get('input_collapse', 0)),
         output_collapse=CollapseLevel(metadata.get('output_collapse', 0)),
         heading_collapsed=metadata.get('heading_collapsed', False),
+        attachments=dict(jcell.get("attachments") or {}),
         bookmark=metadata.get('bookmark', 0),
         llm_execution=dict(metadata.get('dialeng_llm_execution') or {}),
         raw_metadata=dict(metadata),

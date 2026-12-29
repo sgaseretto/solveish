@@ -21,12 +21,35 @@ flowchart LR
 tool discovery, and skill augmentation. Providers only translate the normalized
 request and emit normalized events.
 
+### Dialog help
+
+`services/llm/dialog_help.py` recognizes product names and common English
+questions about notebook behavior. It reads the packaged
+[`guide.md`](../../dialeng/builtin_skills/dialog-help/guide.md) once per process.
+Both streaming paths add that reference to the system instructions on a
+match. The notebook messages, source and context budget stay unchanged.
+The Codex skill reader also supports follow-ups through normal skill discovery.
+
+```mermaid
+flowchart LR
+    Question[Current Prompt] --> Match{Dialeng question?}
+    Match -->|No| Normal[Ordinary request or demo]
+    Match -->|Yes| Guide[Packaged guide]
+    Guide -->|Mock| Local[Up to two matching sections or overview]
+    Guide -->|Real provider| System[Reference in system instructions]
+```
+
 ## Codex Authentication And Transport
 
 Codex credentials come from `DIALENG_OPENAI_CODEX_ACCESS_TOKEN` or Dialeng's
 private `~/.dialeng/auth.json` OAuth store. Login uses PKCE and a loopback
 callback, with manual completion available when the callback port cannot be
 opened. Browser status responses never expose tokens.
+
+A refresh rejected with HTTP 400, 401 or 403 invalidates the provider inventory.
+The auth service remembers a digest of the rejected refresh token in memory
+and exposes the reconnect option. A new login clears that state. Transient
+failures allow a retry.
 
 The Codex provider uses WebSocket first and SSE as a pre-output fallback. It
 sends a fresh Responses request with `store=false`, complete text/image context,
@@ -58,6 +81,36 @@ must explicitly belong to `openai_codex` or `bedrock`; removed provider keys and
 unknown provider defaults stop startup with a path-specific diagnostic rather
 than being ignored. Import-time bootstrap uses in-memory defaults until the CLI
 has selected the actual project root.
+
+### Account model discovery
+
+```mermaid
+flowchart TD
+    A[Startup or OAuth login] --> B[Codex model catalog]
+    C[Settings or real Codex Prompt] --> B
+    B -->|Fresh| F[Effective model choices]
+    B -->|Expired or missing| D[Authenticated GET /codex/models]
+    D -->|Success| E[Filter listed models and rank by default and priority]
+    E --> F
+    D -->|Failure| G[Last list for this account or static project list]
+    G --> F
+    F --> H[Keep available notebook choice]
+    H -->|Unavailable or new| I[Use available project preference or first ranked model]
+```
+
+`OpenAICodexProvider.list_models` uses the same OAuth headers as Responses and
+sends the required `client_version` query parameter. The auth service owns an
+in-memory `CodexModelCatalog`. Concurrent lookups share a lock. Results expire
+after 15 minutes and failed lookups retry on demand after one minute. Login,
+logout and rejected refresh credentials clear the catalog. Each parsed
+`DialengConfig` reads the same runtime choices, including after Settings reloads.
+
+During startup the server accepts connections while discovery runs. Open
+notebooks keep saved model IDs until validation finishes. The server reconciles
+idle Codex notebooks and broadcasts updated selectors. A Prompt that arrives
+early waits for discovery outside the notebook mutation lock. Settings exposes
+the configured preference separately from the effective selection, so unrelated
+edits leave the preferred model unchanged.
 
 ## Prompt Operation Boundary
 

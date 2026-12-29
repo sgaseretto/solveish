@@ -232,6 +232,10 @@ def settings_snapshot(
         configured = definition.default if raw_value is missing else raw_value
         source = "default" if raw_value is missing else "project"
         effective = configured
+        if path == "models.defaults.openai_codex":
+            effective = config.get_default_model("openai_codex")
+            if effective != configured:
+                source = "account"
         managed = False
         diagnostic = None
         if definition.env_var and os.environ.get(definition.env_var) is not None:
@@ -257,7 +261,7 @@ def settings_snapshot(
             **definition.public(),
             "configured_value": public_configured,
             "effective_value": public_effective,
-            "value": public_effective if managed else public_configured,
+            "value": public_effective if managed or source == "account" else public_configured,
             "is_set": bool(configured),
             "source": source,
             "managed": managed,

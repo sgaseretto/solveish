@@ -284,10 +284,12 @@ def cell_to_llm_messages(cell: 'Cell') -> List[Dict]:
         return [{"role": "user", "content": content_blocks}]
 
     elif cell_type == "note":
-        return [{"role": "user", "content": cell.source}]
+        from dialeng.services.cell_tools import text_with_attachments
+        return [{"role": "user", "content": text_with_attachments(cell)}]
 
     elif cell_type == "prompt":
-        msgs = [{"role": "user", "content": cell.source}]
+        from dialeng.services.cell_tools import text_with_attachments
+        msgs = [{"role": "user", "content": text_with_attachments(cell)}]
         if cell.output:
             # Strip LLM Steps HTML and base64 images from output
             clean_output = _strip_base64_images(_strip_llm_steps_html(cell.output))

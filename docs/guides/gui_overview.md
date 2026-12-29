@@ -263,6 +263,11 @@ Shell cells execute bash commands. Only available if shell cells are enabled in 
 
 ## Cell Header Controls
 
+Open **•••** to access [Cell tools](how_to_use_a_dialog.md#cell-tools).
+Each header estimates text tokens. Notes starting with a Markdown heading
+also have a section arrow beside that estimate. It folds the cells beneath
+the heading independently of the input and output collapse controls.
+
 Every cell has a header bar with controls split into two groups: info on the left, actions on the right.
 
 ### State Indicators
@@ -476,6 +481,9 @@ save them against the latest backend revision.
 | `Ctrl/Cmd+Enter` | Run cell (stay in place) |
 | `Ctrl/Cmd+S` | Save notebook |
 | `D D` | Delete cell (press D twice quickly) |
+| `c` or `x`, then `v` | Copy inputs or move the selection below another cell |
+| Shift+click or Shift+↑ / Shift+↓ | Extend the selection from its anchor |
+| `s s` | Save the dialog |
 | `Ctrl/Cmd+Backspace` | Delete cell |
 | `Esc` | Exit edit mode / blur active element |
 | `Esc Esc` | Cancel all running cells (double press within 500ms) |
@@ -495,7 +503,7 @@ save them against the latest backend revision.
 | `Ctrl+Shift+P` | Add prompt cell at end |
 | `Ctrl+Shift+E` | Toggle file explorer sidebar |
 
-### Inside the Ace editor
+### Inside the Monaco editor
 
 | Shortcut | Action |
 |----------|--------|
